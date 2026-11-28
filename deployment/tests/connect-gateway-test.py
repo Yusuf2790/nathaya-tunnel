@@ -67,7 +67,7 @@ async def exercise(work, haproxy):
             process = subprocess.Popen([haproxy, '-db', '-f', str(config)])
             for _ in range(50):
                 try:
-                    _, writer = await dial()
+                    _, writer = await asyncio.open_connection('127.0.0.1', port)
                     writer.close()
                     await writer.wait_closed()
                     break
