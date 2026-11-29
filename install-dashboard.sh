@@ -6,14 +6,14 @@ timer=nathaya-traffic.timer
 ssh_service=nathaya-dropbear.service
 ws_service=nathaya-ws.service
 proxy_service=nathaya-haproxy.service
-connect_service=nathaya-connect.service
+retired_unit=nathaya-connect.service
 app_files=(
     menu.sh
     modules/common/{functions,telegram,ui}.sh
     modules/dashboard/{dashboard.sh,traffic.sh,traffic.py,ports.sh}
     modules/stack/badvpn.py
     modules/menu/{domain,main,set_domain,ssh}.sh
-    modules/ssh/{backend,ws_gateway,connect_gateway,transport}.py
+    modules/ssh/{backend,ws_gateway,transport}.py
 )
 deploy_files=(deployment/menu deployment/nathaya-login.sh "deployment/$service" "deployment/$timer")
 local_uid=0
@@ -39,8 +39,7 @@ set_paths() {
     ws_cert="$base/etc/nathaya-tunnel/tls/fullchain.pem"
     ws_key="$base/etc/nathaya-tunnel/tls/privkey.pem"
     certbot_live="$base/etc/letsencrypt/live"
-    connect_key="$base/etc/nathaya-tunnel/connect.key"
-    connect_socket="$base/run/nathaya-connect/proxy.sock"
+    ws_alias_file="$base/etc/nathaya-tunnel/ws-host-aliases.conf"
     stack_config="$base/etc/nathaya-tunnel/managed-stack"
     stack_bins="$base/etc/nathaya-tunnel/bin"
     haproxy_bin=/usr/sbin/haproxy
@@ -112,10 +111,11 @@ validate_host() {
 
 validate_sources() {
     local f
-    for f in "${app_files[@]}" "${staged_deployment[@]}" deployment/nathaya-haproxy.cfg.in deployment/nathaya-connect.cfg.in deployment/render-stack.py \
+    for f in "${app_files[@]}" "${staged_deployment[@]}" deployment/nathaya-haproxy.cfg.in deployment/render-stack.py \
         deployment/ssh-banner.html \
         deployment/legacy/{nathaya-ws,nathaya-haproxy,nathaya-connect}.service \
-        deployment/legacy/{nathaya-nginx,nathaya-ws,nathaya-connect}-pre-redesign.service; do
+        deployment/legacy/{nathaya-nginx,nathaya-ws,nathaya-connect}-pre-redesign.service \
+        deployment/legacy/{nathaya-ws,nathaya-connect}-pre-retirement.service; do
         [[ -f "$source_dir/$f" && ! -L "$source_dir/$f" && -r "$source_dir/$f" ]] ||
             die "file sumber hilang, bukan file biasa, atau tidak terbaca: $f"
     done
@@ -203,10 +203,12 @@ check_conflicts() {
     (( !have_app_files || existing )) || conflict "$target"
     select_ssh_module
     select_stack
+    select_retired_transport
     select_ws_units
     check_unit_conflicts
     check_ssh_ports
     check_ws_ports
+    check_retired_listener before
     check_stack_ports
     check_stack_host
     check_vendor_proxy
@@ -273,7 +275,9 @@ stage_files() {
                 ;;
         esac
     done
-    for unit in "${managed_units[@]}"; do verify_units+=("$stage/deployment/$unit"); done
+    for unit in "${managed_units[@]}"; do
+        if [[ "$unit" != "$retired_unit" ]]; then verify_units+=("$stage/deployment/$unit"); fi
+    done
     systemd-analyze --system verify "${verify_units[@]}" \
         > "$backup/unit-verify.log" 2>&1 || die "validasi unit gagal; lihat $backup/unit-verify.log"
 }
@@ -393,7 +397,7 @@ deploy() {
     fi
     install -d -m 0700 -- "$backup/files" || die 'tidak dapat menyiapkan direktori backup'
     snapshot_states
-    for f in "${outputs[@]}"; do record_file "$f"; done
+    for f in "${outputs[@]}" "${retired_files[@]}"; do record_file "$f"; done
 
     if [[ ${prior_active[$ssh_service]} == active ]] &&
        cmp -s -- "$target/modules/ssh/backend.py" "$stage/modules/ssh/backend.py" && relay_config_is_running; then
@@ -401,11 +405,15 @@ deploy() {
     fi
     deployment_started=1
     units_touched=1
-    for unit in "$connect_service" "$proxy_service" "$ws_service" "${stack_units[@]}" "$timer"; do
+    for unit in "$proxy_service" "$ws_service" "$retired_unit" "${stack_units[@]}" "$timer"; do
         if [[ ${prior_active[$unit]:-inactive} == active ]]; then
             runtime_touched[$unit]=1
             unit_action stop "$unit" || die "gagal menghentikan $unit sebelum deployment"
         fi
+    done
+    for f in "${retired_files[@]}"; do
+        touched+=("$f")
+        rm -- "$f" || die "gagal menghapus artefak transport lama: $f"
     done
     for i in "${!inputs[@]}"; do put_file "${inputs[i]}" "${outputs[i]}"; done
     unit_action daemon-reload || die 'systemctl daemon-reload gagal'
@@ -415,7 +423,6 @@ deploy() {
     [[ $(unit_property "$timer" ActiveState) == active ]] || die "$timer tidak berjalan (active)"
     # Do not stop a working direct SSH listener until the frontend units start.
     activate_stack
-    if (( connect_enabled )); then activate_connect_unit; fi
     activate_ws_units
     if (( restart_ssh )); then
         runtime_touched[$ssh_service]=1
@@ -428,6 +435,7 @@ deploy() {
     verify_relay
     check_ws_ports 1
     verify_transport_frontend
+    verify_transport_retired
     deployment_started=0
 }
 
@@ -435,8 +443,8 @@ main() {
     local mode_install=install request_login=0 login_enabled=0 option ws_domain= vendor_fresh=0 badvpn_enabled=0
     local -a stack_units=() vendor_added=()
     local set_domain=0 use_certbot=0 requested_domain= certbot_email= tls_source_cert= tls_source_key= ssh_tls_sni=
-    local fresh_ports=0 ssh_ports_display= connect_enabled=0 connect_legacy=0 ssh_silent_compat=0 rotate_relay=0
-    local -a ssh_ports=()
+    local fresh_ports=0 ssh_ports_display= ssh_silent_compat=0 rotate_relay=0
+    local -a ssh_ports=() ws_aliases=() retired_files=()
     local -a packages=() managed_units=() staged_deployment=()
     local backup= stage= pending_temp= backup_count=0 deployment_started=0 units_touched=0 lock_fd
     local -a touched=() created_dirs=()
@@ -510,7 +518,6 @@ main() {
     printf 'SSH TCP 80: aktif melalui HAProxy (inspeksi hingga 5 detik).\n'
     printf 'SSH TLS TCP 443: %s.\n' "$ws_domain"
     if [[ -n "$ssh_tls_sni" ]]; then printf 'SNI SSH TLS tambahan: %s.\n' "$ssh_tls_sni"; fi
-    if (( connect_enabled )); then printf 'HTTPS CONNECT TCP 8443: enabled, active.\n'; fi
     printf 'HAProxy HTTP TCP 8080; Nginx/Xray internal; OpenVPN TCP 1194 dan UDP 2200.\n'
     if (( badvpn_enabled )); then printf 'BadVPN TCP internal 7100/7200/7300 aktif.\n'; else printf 'BadVPN belum aktif (binari terverifikasi tidak disediakan).\n'; fi
     printf 'UDP Custom: belum diimplementasikan.\n'

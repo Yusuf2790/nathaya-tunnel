@@ -21,14 +21,15 @@ def credentials():
     directory = Path(os.environ['CREDENTIALS_DIRECTORY'])
     token = (directory / 'relay').read_text(encoding='ascii').strip()
     domain = (directory / 'domain').read_text(encoding='ascii').strip()
+    aliases = (directory / 'aliases').read_text(encoding='ascii').splitlines()
     if not re.fullmatch('[a-f0-9]{64}', token) or not domain:
         raise ValueError('gateway_credentials_invalid')
-    return token, domain
+    return token, domain, aliases
 
 
-def source_ip(request, token, domain):
+def source_ip(request, token, allowed_hosts):
     hosts = request.headers.getall('Host', [])
-    if len(hosts) != 1 or hosts[0].lower() not in {domain, domain + ':80', domain + ':443'}:
+    if len(hosts) != 1 or hosts[0].lower() not in allowed_hosts:
         tr.event('websocket', 'invalid_host')
         raise web.HTTPBadRequest()
     auth = request.headers.getall('X-Nathaya-Relay-Auth', [])
@@ -44,7 +45,8 @@ def source_ip(request, token, domain):
         raise web.HTTPForbidden() from None
 
 
-def build_app(token, domain, upstream_port=18091, pool=None):
+def build_app(token, domain, upstream_port=18091, pool=None, aliases=()):
+    allowed_hosts = {name + port for name in (domain, *aliases) for port in ('', ':80', ':443')}
     pool = pool if pool is not None else tr.Pool('websocket', 64)
 
     async def relay(request):
@@ -53,7 +55,7 @@ def build_app(token, domain, upstream_port=18091, pool=None):
         target = None
         ws = web.WebSocketResponse(heartbeat=30, max_msg_size=262144, compress=False)
         try:
-            source = source_ip(request, token, domain)
+            source = source_ip(request, token, allowed_hosts)
             if request.raw_path != '/':
                 tr.event('websocket', 'invalid_http_request')
                 raise web.HTTPNotFound()
@@ -137,12 +139,12 @@ def raw_handler(token, trusted_uid, upstream_port=18091, pool=None):
 
 async def main():
     stop = tr.stop_signal()
-    token, domain = credentials()
+    token, domain, aliases = credentials()
     proxy_uid = pwd.getpwnam('haproxy').pw_uid
     group = grp.getgrnam('haproxy').gr_gid
     path = Path('/run/nathaya-ws/raw.sock')
     websockets, raw = tr.Pool('websocket', 64), tr.Pool('ssh_tcp_tls', 64)
-    runner = web.AppRunner(build_app(token, domain, pool=websockets), access_log=None, shutdown_timeout=5)
+    runner = web.AppRunner(build_app(token, domain, pool=websockets, aliases=aliases), access_log=None, shutdown_timeout=5)
     await runner.setup()
     server = None
     try:

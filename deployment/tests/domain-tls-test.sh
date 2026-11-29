@@ -14,7 +14,8 @@ ws_domain=sg1.example.test
 requested_domain=$ws_domain
 use_certbot=0
 tls_source_cert= tls_source_key=
-inputs=(); outputs=()
+inputs=(); outputs=(); ws_aliases=(); ssh_tls_sni=
+domain_resolution() { printf '192.0.2.1\n'; }
 
 printf 'DOMAIN="old.example.test"\nKEEP="fixture untouched"\n' > "$ws_config"
 [[ $(configured_domain) == old.example.test ]]
@@ -31,6 +32,21 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$stage/other.
 if valid_tls_pair "$stage/ws/fullchain.pem" "$stage/other.pem"; then
     printf 'Pasangan private key salah diterima\n' >&2; exit 1
 fi
+printf '%s\n' '# comment' 'Alias.Example.Test' > "$ws_alias_file"
+read_ws_aliases
+[[ ${ws_aliases[*]} == alias.example.test ]]
+if valid_tls_pair "$stage/ws/fullchain.pem" "$stage/ws/privkey.pem"; then exit 1; fi
+openssl req -x509 -nodes -newkey rsa:2048 -days 1 -subj "/CN=$ws_domain" \
+    -addext "subjectAltName=DNS:$ws_domain,DNS:alias.example.test" -keyout "$stage/ws/privkey.pem" -out "$stage/ws/fullchain.pem" 2>/dev/null
+valid_tls_pair "$stage/ws/fullchain.pem" "$stage/ws/privkey.pem"
+for bad in "$ws_domain" '*.example.test' 'alias.example.test:443'; do
+    printf '%s\n' "$bad" > "$ws_alias_file"
+    if (read_ws_aliases >/dev/null 2>&1); then exit 1; fi
+done
+printf '%s\n' alias.example.test Alias.Example.Test > "$ws_alias_file"
+if (read_ws_aliases >/dev/null 2>&1); then exit 1; fi
+chmod 0666 "$ws_alias_file"
+if (read_ws_aliases >/dev/null 2>&1); then exit 1; fi
 stage_domain_outputs
 grep -Fxq 'DOMAIN="sg1.example.test"' "$stage/ws/config.conf"
 grep -Fxq 'KEEP="fixture untouched"' "$stage/ws/config.conf"

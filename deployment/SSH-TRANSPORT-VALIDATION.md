@@ -21,6 +21,11 @@ Gunakan WS biner standar, bukan payload raw-after-HTTP atau Host pihak ketiga.
   memutus tunnel. Daftar port direct pilihan admin dipertahankan. Untuk legacy
   109-only, cek TCP 143 bebas sebelum menambahkan `143` pada `ssh-ports.conf`
   dan simpan salinan konfigurasi admin sebelum mengubahnya.
+- Migrasi otomatis menghentikan dan menghapus unit dan symlink transport
+  lama yang dikenali. Listener yang tidak terkait tidak dihentikan dan
+  dapat menghentikan pembaruan melalui pemeriksaan konflik. Kredensial lama
+  tidak dibaca atau diubah; hapus secara manual setelah masa rollback jika
+  tidak lagi dibutuhkan.
 - Rollback otomatis menggunakan file dan status unit dari transaksi tersebut;
   periksa log root di `/var/backups/nathaya-install.*`. Snapshot VM adalah
   rollback untuk update yang sudah sukses atau proses yang terhenti paksa.
@@ -28,8 +33,7 @@ Gunakan WS biner standar, bukan payload raw-after-HTTP atau Host pihak ketiga.
   rollback unit/file. Simpan cadangan secara terbatas karena memuat kunci.
 - Rotasi relay internal: `sudo bash install-dashboard.sh --rotate-relay-key`
   dalam maintenance window. Penggantian file dan restart terkoordinasi oleh
-  transaksi installer. Rotasi ini tidak mengganti kredensial HTTPS CONNECT atau
-  akun SSH. Jangan mengedit `managed-ws/relay.key` atau HAProxy secara terpisah.
+  transaksi installer. Rotasi ini tidak mengganti akun SSH. Jangan mengedit `managed-ws/relay.key` atau HAProxy secara terpisah.
 
 ## Fixture Linux (tidak memodifikasi VPS)
 
@@ -45,7 +49,7 @@ python3 -B deployment/tests/stack-render-test.py
 python3 -B deployment/tests/ssh-backend-test.py
 timeout 90s python3 -B deployment/tests/ws-proxy-test.py
 NATHAYA_TEST_STRICT=1 timeout 90s python3 -B deployment/tests/ws-proxy-test.py
-timeout 60s python3 -B deployment/tests/connect-gateway-test.py
+bash deployment/tests/domain-tls-test.sh
 bash deployment/tests/installer-smoke.sh
 ```
 
@@ -63,12 +67,9 @@ dalam review Git. Jangan tampilkan isi konfigurasi/backup yang menyimpan rahasia
    loopback tidak boleh diakses dari luar. Periksa firewall yang sudah ada;
    jangan buka 18080/18091/10001–10008; 1010/1013 tidak dibutuhkan.
 2. Login melalui direct 109 dan 143, TCP 80, SSH TLS 443, WS/WSS `/`, dan
-   CONNECT TLS 8443 bila diaktifkan. Gunakan target forwarding uji yang diizinkan.
-   Pada CONNECT: proxy HTTPS dengan sertifikat diverifikasi, Basic `nathaya`,
-   tujuan `DOMAIN:109`, dan password SSH terpisah. Uji password salah, permintaan
-   shell/PTY, header Host salah, auth relay salah, dan sumber palsu; cek pencatatan
-   sumber pelanggan dari alamat IPv4/IPv6 yang diketahui. Uji ukuran pesan WS
-   berlebih dan putus sambung agar slot dilepas.
+   WSS menggunakan alias jika dikonfigurasi. Gunakan target forwarding uji yang
+   diizinkan. Uji password salah, shell/PTY, Host yang tidak terdaftar, auth relay
+   salah, dan pencatatan alamat sumber IPv4/IPv6. Uji putus sambung agar slot dilepas.
 3. Uji Create, Trial, Renew, Delete, expiry, Lock/Unlock; uji data tetap ada
    setelah upgrade/reinstall. Uji sesi paralel dan IP berbeda; **Limit IP dan
    batas sesi per akun belum ditegakkan oleh backend saat ini**, jadi jangan
@@ -83,10 +84,8 @@ dalam review Git. Jangan tampilkan isi konfigurasi/backup yang menyimpan rahasia
    Bandingkan RSS, CPU, FD, throughput dan waktu handshake sebelum/sesudah pada
    512 MB dan 1 GB. Belum ada hasil benchmark.
 
-Troubleshooting: `sudo journalctl -u nathaya-ws -u nathaya-connect -u nathaya-nginx -u nathaya-haproxy --since '-15 min'`.
-Cari `invalid_host`, `invalid_websocket_handshake`, `proxy_authentication_failed`,
-`relay_authentication_failed`, `upstream_timeout`, dan `resource_limit_reached`.
-Saat melaporkan, hapus alamat dan metadata privat. Batasi log debug dan jangan
-unggah config HAProxy yang memuat token internal. `502` pada CONNECT bisa
-berarti relay menolak, backend penuh, atau tidak ada worker SSH yang mengirim
-identifikasi (misalnya tidak ada akun aktif), bukan kredensial proxy salah.
+Troubleshooting: `sudo journalctl -u nathaya-ws -u nathaya-nginx -u nathaya-haproxy --since '-15 min'`.
+Cari `invalid_host`, `invalid_websocket_handshake`, `relay_authentication_failed`,
+`upstream_timeout`, dan `resource_limit_reached`. Jangan unggah konfigurasi
+HAProxy yang memuat token internal. `502` pada WS/WSS bisa berarti backend
+penuh atau worker SSH tidak siap (misalnya tidak ada akun aktif).

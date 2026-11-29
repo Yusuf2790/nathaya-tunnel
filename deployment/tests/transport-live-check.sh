@@ -12,6 +12,7 @@ for sock in /run/nathaya-nginx/{ws,grpc}.sock /run/nathaya-ws/raw.sock; do
 done
 [[ $(stat -c '%a:%G' /run/nathaya-nginx) == 750:haproxy ]]
 ss -Hltn | awk '$4 ~ /:(1010|1013)$/ { print "Unexpected old TCP listener: " $4; bad=1 }
+    $4 ~ /:8443$/ { print "Retired listener is still open: " $4; bad=1 }
     $4 ~ /:(18080|18091|1000[1-8])$/ && $4 !~ /^(127\.0\.0\.1|\[::1\]):/ { print "Unexpected public listener: " $4; bad=1 }
     END { exit bad }'
 /usr/sbin/haproxy -c -f /etc/nathaya-tunnel/managed-ws/haproxy.cfg
@@ -47,10 +48,7 @@ else:
 def status(port, tls, authority, version=None):
     with socket.create_connection(('127.0.0.1', port), timeout=5) as raw:
         with (context.wrap_socket(raw, server_hostname=host) if tls else raw) as conn:
-            if port == 8443:
-                request = f'CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n'
-            else:
-                request = f'GET / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n'
+            request = f'GET / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n'
             if version is not None:
                 request = request.replace('Connection: close', 'Connection: Upgrade')
                 request += (f'Upgrade: websocket\r\nSec-WebSocket-Version: {version}\r\n'
@@ -62,8 +60,5 @@ def status(port, tls, authority, version=None):
 assert status(80, False, host) == 308
 assert status(80, False, 'not-owned.invalid') == 400
 assert status(443, True, host, version=8) == 400
-if Path('/run/nathaya-connect/proxy.sock').is_socket():
-    assert status(8443, True, host + ':109') == 407
-    assert status(8443, True, 'example.invalid:22') == 403
 PY
-printf 'OK: listener, SSH identification, batas internal, TLS/HTTP dan penolakan CONNECT yang aktif. Bukan uji login/forwarding.\n'
+printf 'OK: listener, SSH identification, batas internal, TLS/HTTP dan port transport lama ditutup. Bukan uji login/forwarding.\n'

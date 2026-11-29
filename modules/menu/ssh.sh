@@ -169,10 +169,6 @@ ssh_detail_lines() {
         if [[ $(port_state nathaya-haproxy.service TCP 80) == ON ]]; then ssh_row 'SSH WS' '80 /'; fi
         if [[ $(port_state nathaya-haproxy.service TCP 443) == ON ]]; then ssh_row 'SSH TLS / WSS' '443 (WSS path /)'; fi
     fi
-    if declare -F port_state >/dev/null && systemctl is-active --quiet nathaya-connect.service &&
-       [[ -S /run/nathaya-connect/proxy.sock && $(port_state nathaya-haproxy.service TCP 8443) == ON ]]; then
-        ssh_row 'HTTPS CONNECT' '8443 (auth proksi)'
-    fi
     ssh_rule
     ssh_row 'Limit IP' "$(ssh_limit_label "${account[4]}")"
     ssh_row 'Batas sesi' "${account[5]} koneksi aktif"

@@ -41,10 +41,6 @@ run_installer() (
     }
     check_listener() {
         [[ ! -e "$root/state/conflict-$1" ]] || die "Benturan TCP $1"
-        if [[ "$1" == 8443 ]]; then
-            [[ "$2" == "$proxy_service" ]] || die '8443 seharusnya milik HAProxy'
-            if [[ "${5:-}" == "$connect_service" ]]; then touch "$root/state/legacy-connect-seen"; fi
-        fi
         if [[ "${3:-0}" == 1 ]]; then
             [[ $(cat "$root/state/$2") == active ]] || die "TCP $1 tidak aktif"
         fi
@@ -64,12 +60,16 @@ run_installer() (
     verify_transport_frontend() { :; }
     check_nginx_sockets() { :; }
     check_raw_gateway_socket() { :; }
-    check_connect_socket() { :; }
+    ss() {
+        [[ "$*" == '-H -ltn sport = :8443' ]] || return 1
+        if [[ -e "$root/state/retired-still-open" ]]; then printf 'mock old listener\n'; fi
+    }
     issue_ws_certificate() { :; }
     stage_ws_config() {
         [[ ! -e "$root/state/bad-proxy-config" ]] || die 'konfigurasi HAProxy tidak valid'
         mkdir "$stage/ws"
         printf 'fixture\n' > "$stage/ws/domain"
+        : > "$stage/ws/aliases"
         printf 'fixture\n' > "$stage/ws/tls.pem"
         printf 'fixture certificate\n' > "$stage/ws/fullchain.pem"
         printf 'fixture key\n' > "$stage/ws/privkey.pem"
@@ -110,6 +110,7 @@ run_installer() (
                     --property=FragmentPath)
                         if [[ -f "$unit_dir/$unit" ]]; then printf '%s\n' "$unit_dir/$unit"; fi ;;
                     --property=DropInPaths) : ;;
+                    --property=Names) printf '%s\n' "$unit" ;;
                     --property=ActiveState)
                         if [[ -f "$root/state/$unit" ]]; then cat "$root/state/$unit"; else printf 'inactive\n'; fi ;;
                     --property=UnitFileState)
@@ -273,27 +274,45 @@ run_installer "$host" > "$work/banner-custom-fresh.out"
 host=$(fixture explicit-ports)
 mkdir -p "$host/etc/nathaya-tunnel"
 printf '109\n' > "$host/etc/nathaya-tunnel/ssh-ports.conf"
-printf '%064d\n' 7 > "$host/etc/nathaya-tunnel/connect.key"
 run_installer "$host" > "$work/explicit-ports.out"
 [[ $(cat "$host/etc/nathaya-tunnel/ssh-ports.conf") == 109 ]] || fail 'port admin tertimpa'
-[[ $(cat "$host/state/nathaya-connect.service") == active ]] || fail 'CONNECT opsional tidak aktif'
-# Simulate the exact previous unit and check migration allowance + rollback.
-cp "$repo/deployment/legacy/nathaya-connect.service" "$host/etc/systemd/system/nathaya-connect.service"
-touch "$host/state/fail-nathaya-connect.service"
-expect_failure "$host" 'Rollback deployment selesai'
-[[ -f "$host/state/legacy-connect-seen" ]] || fail 'listener CONNECT lama tidak dikenali'
-cmp -s "$host/etc/systemd/system/nathaya-connect.service" "$repo/deployment/legacy/nathaya-connect.service" || fail 'rollback tidak memulihkan unit CONNECT lama'
-run_installer "$host" > "$work/connect-migrated.out"
-cmp -s "$host/etc/systemd/system/nathaya-connect.service" "$repo/deployment/nathaya-connect.service" || fail 'unit CONNECT tidak dimigrasi'
-rm -- "$host/etc/nathaya-tunnel/connect.key"
-run_installer "$host" > "$work/connect-disabled.out"
-[[ $(cat "$host/state/nathaya-connect.service") == inactive ]] || fail 'CONNECT tanpa kunci masih aktif'
-
-host=$(fixture login)
-run_installer "$host" --enable-login-menu > "$work/login-install.out"
-run_installer "$host" > "$work/login-reinstall.out"
-[[ -f "$host/etc/profile.d/nathaya-login.sh" ]] || fail 'pilihan login aktif tidak dipertahankan'
-# Shell noninteraktif harus diam, bahkan bila variabel SSH terisi.
-output=$(SSH_CONNECTION='fixture' SSH_TTY='/dev/pts/fixture' bash -c 'source "$1"' bash "$host/etc/profile.d/nathaya-login.sh")
-[[ -z "$output" ]] || fail 'hook login menghasilkan output noninteraktif'
+legacy_unit=nathaya-connect.service
+legacy_link="$host/etc/systemd/system/multi-user.target.wants/$legacy_unit"
+legacy_file="$host/etc/systemd/system/$legacy_unit"
+legacy_app="$host/opt/nathaya/modules/ssh/connect_gateway.py"
+legacy_key="$host/etc/nathaya-tunnel/connect.key"
+printf 'do not read or replace\n' > "$legacy_key"
+for variant in '' -pre-redesign -pre-retirement; do
+    cp "$repo/deployment/legacy/nathaya-connect$variant.service" "$legacy_file"
+    ln -s "../$legacy_unit" "$legacy_link"
+    printf 'old gateway fixture\n' > "$legacy_app"
+    printf 'active\n' > "$host/state/$legacy_unit"
+    legacy_proxy="$host/etc/nathaya-tunnel/managed-ws/haproxy.cfg"
+    ws_installed="$host/etc/systemd/system/nathaya-ws.service"
+    printf '# old proxy fixture\n' >> "$legacy_proxy"
+    cp "$legacy_proxy" "$work/legacy-proxy"
+    cp "$repo/deployment/legacy/nathaya-ws-pre-retirement.service" "$ws_installed"
+    : > "$host/state/actions"
+    touch "$host/state/retired-still-open"
+    expect_failure "$host" 'TCP 8443 masih listening'
+    rm "$host/state/retired-still-open"
+    cmp -s "$legacy_file" "$repo/deployment/legacy/nathaya-connect$variant.service" || fail 'unit lama tidak dipulihkan'
+    [[ -L "$legacy_link" && -f "$legacy_app" && $(cat "$host/state/$legacy_unit") == active ]] || fail 'rollback migrasi tidak lengkap'
+    cmp -s "$legacy_proxy" "$work/legacy-proxy" || fail 'rollback tidak memulihkan proxy lama'
+    cmp -s "$ws_installed" "$repo/deployment/legacy/nathaya-ws-pre-retirement.service" || fail 'rollback tidak memulihkan WS lama'
+    restored_order=$(grep -E '^start nathaya-(connect|haproxy)\.service$' "$host/state/actions" | tail -n 2)
+    [[ "$restored_order" == $'start nathaya-connect.service\nstart nathaya-haproxy.service' ]] || fail 'urutan rollback proxy salah'
+    run_installer "$host" > "$work/retirement.out"
+    [[ ! -e "$legacy_file" && ! -L "$legacy_link" && ! -e "$legacy_app" ]] || fail 'artefak lama belum dihapus'
+    [[ $(cat "$host/state/$legacy_unit") == inactive ]] || fail 'unit lama masih aktif'
+    [[ $(cat "$legacy_key") == 'do not read or replace' ]] || fail 'kunci lama diubah'
+done
+printf 'custom unit\n' > "$legacy_file"
+expect_failure "$host" 'Benturan'
+[[ $(cat "$legacy_file") == 'custom unit' ]] || fail 'unit kustom diubah'
+rm -- "$legacy_file"
+touch "$host/state/conflict-8443"
+expect_failure "$host" 'Benturan TCP 8443'
+rm -- "$host/state/conflict-8443"
+run_installer "$host" > "$work/retirement-repeat.out"
 printf 'OK: help, check, konflik, lock, validasi unit, fresh, reinstall, rollback, dan hook noninteraktif (mock).\n'

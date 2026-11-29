@@ -114,7 +114,6 @@ Instalasi standar memasang dan mengaktifkan `nathaya-dropbear.service`,
 | SSH melalui TLS (NetMod) | 443 | Host dan SNI domain VPS, verifikasi TLS aktif. |
 | WS (NoSSL) | 80 | Klien SSH-over-WebSocket standar, host domain VPS, path `/`, TLS mati. |
 | WSS | 443 | Klien SSH-over-WebSocket standar, host dan SNI domain VPS, path `/`, verifikasi TLS aktif. |
-| HTTPS CONNECT (opsional) | 8443 | Proksi TLS domain VPS, autentikasi Basic, tujuan tetap `DOMAIN:109`. Dukungan NetMod belum diuji. |
 
 Instalasi baru tanpa konfigurasi port menyimpan `109 143` di
 `/etc/nathaya-tunnel/ssh-ports.conf`. Instal ulang mempertahankan pilihan admin;
@@ -131,7 +130,7 @@ Panduan pembaruan, rollback, dan matriks uji: [Gerbang rilis SSH transport](depl
 | SSH melalui TLS | Domain VPS, TCP 443 | `none` | kosong | SSL/TLS; verifikasi sertifikat aktif |
 
 Kedua profil memakai username/password akun Dropbear Nathaya. Tidak perlu
-WebSocket, header HTTP, atau HTTPS CONNECT untuk profil ini. Pada mode default
+WebSocket atau header HTTP untuk profil ini. Pada mode default
 (ketat), SSH di port 80 dan TLS 443 dengan domain bersama hanya dirutekan
 jika klien mengirim identifikasi SSH sebelum tenggat inspeksi 5 detik. Klien server-first harus memakai direct
 109/143, SNI SSH khusus (TLS 443), atau mengaktifkan mode kompatibilitas di bawah.
@@ -181,7 +180,6 @@ OpenVPN memakai paket distro melalui APT. OpenVPN memerlukan `/dev/net/tun`.
 | TCP 8080 | Publik / HAProxy | HTTP redirect; tidak menerima upgrade WebSocket |
 | TCP 109/143 | Publik / Dropbear | SSH langsung; instal ulang mempertahankan port admin Nathaya |
 | TCP 1194, UDP 2200 | Publik / OpenVPN | Listener terpisah dengan autentikasi sertifikat |
-| TCP 8443 | Publik bila diaktifkan | HTTPS CONNECT terautentikasi dengan tujuan tetap |
 | Socket Unix `ws.sock` / `grpc.sock` | Privat `/run/nathaya-nginx/` | Nginx memisahkan rute SSH WS dan Xray WS/gRPC h2c; TCP 1010/1013 tidak lagi dipakai |
 | TCP 10001–10008 | Loopback / Xray | Inbound sesuai tabel rute di bawah |
 | TCP 18080/18091 | Loopback | Gateway dan relay SSH |
@@ -262,53 +260,17 @@ mengaktifkan ulang frontend setelah validasi; lakukan pada jendela pemeliharaan.
 Rollback memulihkan konfigurasi/PEM dan listener sebelumnya, bukan sesi yang
 sudah putus atau state eksternal Certbot. Lihat [panduan Certbot](https://eff-certbot.readthedocs.io/en/stable/using.html).
 
-### HTTPS CONNECT terbatas
+### Alias SSH WebSocket
 
-Tidak aktif secara default. Untuk mengaktifkan, buat
-`/etc/nathaya-tunnel/connect.key` (milik root, `0600`) berisi satu baris acak,
-misalnya dibuat dengan `openssl rand -hex 32` dan disimpan langsung ke file
-berizin ketat. Jalankan preflight dan installer. Untuk menonaktifkan, hapus
-file kunci dan jalankan installer lagi. Jangan membagikan kunci lewat log.
+Untuk menerima alias domain milik Anda di SSH WS/WSS path `/`, buat
+`/etc/nathaya-tunnel/ws-host-aliases.conf` sebagai file biasa milik root,
+mode `0644` atau lebih ketat. Tulis satu hostname DNS per baris (maksimal 16).
+Jangan gunakan wildcard, port, skema, DOMAIN utama, atau nama SNI SSH khusus.
+Arahkan DNS ke VPS dan sediakan sertifikat TLS yang mencakup semua nama.
+Untuk WSS, gunakan alias yang sama sebagai SNI dan Host dan verifikasi TLS.
+Alias tidak mengubah domain redirect, Xray, atau account generator. Hapus
+baris atau file tersebut dan jalankan pembaruan untuk mencabut alias.
 
-HAProxy menerminasi TLS di **8443**, lalu meneruskan CONNECT ke gateway lewat
-socket Unix privat. Gateway memerlukan metadata PROXY v2 dari UID HAProxy,
-mengabaikan header IP klien, dan selalu meneruskan ke relay Dropbear Nathaya.
-Tujuan satu-satunya adalah `DOMAIN:109`. Auth proksi Basic memakai username
-`nathaya` dengan password dari file kunci; login SSH di dalam tunnel tetap
-memakai akun Dropbear. CONNECT yang diterima mendapat **200**, lalu aliran SSH
-mentah. WebSocket di `/` tetap mendapat **101** dan membawa frame biner.
-
-**Hasil NetMod yang diketahui:** menurut laporan pengguna, SSH TLS langsung
-ke domain utama SG1 pada TCP 443 berhasil. Itu **bukan** CONNECT. Dukungan
-NetMod Android untuk pilihan proksi `http`, Basic auth, dan **TLS ke proksi**
-di 8443 belum terverifikasi. Uji di VPS uji, dengan sertifikat tetap divalidasi:
-
-1. Pilih proksi `http` dan periksa apakah versi NetMod punya pengaturan TLS
-   **untuk koneksi ke proksi**, bukan hanya TLS SSH. Jika tidak ada, jangan
-   masukkan kredensial proksi atau gunakan HTTP publik sebagai pengganti.
-2. Jika TLS ke proksi didukung, isi host proksi dengan domain VPS dan port
-   `8443`; isi tujuan SSH domain yang sama pada `109`. Aktifkan autentikasi
-   proksi Basic, masukkan kredensial proksi di pengaturan auth, dan gunakan
-   SSH biasa (tanpa TLS kedua atau WebSocket) di dalam tunnel. Coba Payload
-   kosong dulu agar klien yang membuat CONNECT.
-3. Jika perlu Payload manual dan NetMod menerapkannya **setelah TLS ke
-   proksi**, gunakan CONNECT standar berikut. Ganti hostname dengan domain
-   VPS sendiri. Akhiri header dengan baris kosong (CRLF); jangan tempelkan
-   password ke payload, log, atau tangkapan layar.
-
-~~~http
-CONNECT tunnel.example.com:109 HTTP/1.1
-Host: tunnel.example.com:109
-
-~~~
-
-4. Periksa hasil secara terpisah: TLS/hostname valid, CONNECT mendapat `200`
-   (password salah `407`, tujuan lain `403`), banner SSH muncul, akun SSH
-   autentikasi, lalu trafik berhasil diteruskan. Cek IP pada **Check User Login**
-   dan muat ulang setelah disconnect. Fixture lokal hanya menguji TLS, routing,
-   proxy auth, banner dan byte sintetis, bukan autentikasi SSH/NetMod.
-
-Format CONNECT: [RFC 9110 §9.3.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6).
 
 Supervisor mencatat IP peer listener, bukan header IP dari klien. Semua jalur
 memakai akun, host key, aturan akses, dan inventaris Check User Login yang sama.
@@ -467,7 +429,6 @@ bash deployment/tests/installer-smoke.sh
 bash deployment/tests/ssh-menu-smoke.sh
 bash deployment/tests/domain-tls-test.sh  # fixture OpenSSL, tanpa systemd
 python3 -B deployment/tests/stack-render-test.py
-python3 -B deployment/tests/connect-gateway-test.py
 python3 -B deployment/tests/ws-proxy-test.py  # haproxy, nginx, openssl, aiohttp, h2; port lokal sementara
 python3 -B deployment/tests/ssh-menu-pty-test.py  # memerlukan PTY
 python3 -B deployment/tests/ssh-backend-test.py  # memerlukan cryptography

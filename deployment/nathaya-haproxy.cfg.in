@@ -13,8 +13,6 @@ defaults
     timeout server 30s
     timeout tunnel 1h
 
-@CONNECT_FRONTEND@
-
 frontend nathaya_tcp80
     mode tcp
     bind [::]:80 v4v6
@@ -37,6 +35,7 @@ frontend nathaya_tls_mux
     tcp-request content accept if { req.ssl_hello_type 1 }
     tcp-request content reject if WAIT_END
     @SSH_SNI_ROUTE@
+    @ALIAS_SNI_ROUTE@
     use_backend nathaya_internal_tls_web if { req.ssl_alpn -m str h2 }
     default_backend nathaya_internal_tls_mixed
 
@@ -90,7 +89,7 @@ frontend nathaya_public
     bind unix@/run/nathaya-haproxy/http.sock mode 600 user haproxy group haproxy accept-proxy
     bind unix@/run/nathaya-haproxy/web-tls.sock mode 600 user haproxy group haproxy accept-proxy ssl crt @CERT@ alpn h2,http/1.1
     bind [::]:8080 v4v6
-    acl allowed_host hdr(host) -i @DOMAIN@ @DOMAIN@:80 @DOMAIN@:443 @DOMAIN@:8080
+    acl allowed_host req.fhdr(host) -i @DOMAIN@ @DOMAIN@:80 @DOMAIN@:443 @DOMAIN@:8080
     acl upgrade_present hdr(Upgrade) -m found
     acl websocket hdr(Upgrade) -i websocket
     acl websocket_conn hdr(Connection) -m reg -i (^|,)[[:space:]]*upgrade[[:space:]]*(,|$)
@@ -104,7 +103,10 @@ frontend nathaya_public
     # On the private HTTP socket, PROXY v2 retains the original destination port.
     acl secure_frontend ssl_fc
     acl secure_frontend dst_port 443
-    http-request deny deny_status 400 unless { hdr_cnt(host) eq 1 } allowed_host
+    http-request deny deny_status 400 unless { req.fhdr_cnt(host) eq 1 }
+    @ALIAS_HOST_ACL@
+    @ALIAS_SNI_CHECK@
+    @HOST_CHECK@
     http-request deny deny_status 404 if upgrade_present web_only
     http-request deny deny_status 400 if upgrade_present !websocket
     http-request deny deny_status 400 if upgrade_present !websocket_conn

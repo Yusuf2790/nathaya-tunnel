@@ -2,27 +2,15 @@
 # WS/WSS artifacts participate in the main installer transaction.
 
 select_ws_units() {
-    local unit file link key mode
+    local unit file link
     local -a units=("$ws_service" "$proxy_service")
-    connect_enabled=0; connect_legacy=0; ssh_silent_compat=0
+    ssh_silent_compat=0
     if exists "$ssh_silent_compat_file"; then
         check_parent_dirs "$ssh_silent_compat_file"
         [[ -f "$ssh_silent_compat_file" && ! -L "$ssh_silent_compat_file" ]] && owned "$ssh_silent_compat_file" || conflict "$ssh_silent_compat_file"
         [[ $(stat -c '%a' "$ssh_silent_compat_file") == 600 && $(cat -- "$ssh_silent_compat_file") == enabled ]] ||
             die "Gunakan file root 0600 berisi enabled di $ssh_silent_compat_file, atau hapus untuk mode ketat."
         ssh_silent_compat=1
-    fi
-    if exists "$connect_key"; then
-        check_parent_dirs "$connect_key"
-        [[ -f "$connect_key" && ! -L "$connect_key" ]] && owned "$connect_key" || conflict "$connect_key"
-        mode=$(stat -c '%a' -- "$connect_key")
-        (( (8#$mode & 0077) == 0 )) || die "Beri izin 0600 pada $connect_key"
-        key=$(cat -- "$connect_key")
-        [[ "$key" =~ ^[a-f0-9]{48,128}$ ]] || die "Gunakan 48–128 karakter heksadesimal acak di $connect_key"
-        connect_enabled=1
-    fi
-    if (( connect_enabled )) || exists "$unit_dir/$connect_service" || exists "$unit_dir/multi-user.target.wants/$connect_service"; then
-        units+=("$connect_service")
     fi
     for unit in "${units[@]}"; do
         file="$unit_dir/$unit"; link="$unit_dir/multi-user.target.wants/$unit"
@@ -31,10 +19,8 @@ select_ws_units() {
             [[ -f "$file" && ! -L "$file" ]] && owned "$file" &&
                 { cmp -s -- "$file" "$source_dir/deployment/$unit" ||
                     cmp -s -- "$file" "$source_dir/deployment/legacy/$unit" ||
-                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-redesign.service"; } || conflict "$file"
-            if [[ "$unit" == "$connect_service" ]] && cmp -s -- "$file" "$source_dir/deployment/legacy/$unit"; then
-                connect_legacy=1
-            fi
+                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-redesign.service" ||
+                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-retirement.service"; } || conflict "$file"
         fi
         if exists "$link"; then
             [[ -L "$link" && -f "$file" ]] && owned "$link" &&
@@ -43,7 +29,7 @@ select_ws_units() {
         managed_units+=("$unit")
         staged_deployment+=("deployment/$unit")
     done
-    for file in "$ws_managed"/{haproxy.cfg,tls.pem,relay.key,domain}; do
+    for file in "$ws_managed"/{haproxy.cfg,tls.pem,relay.key,domain,aliases}; do
         check_parent_dirs "$file"
         if exists "$file"; then
             [[ -f "$file" && ! -L "$file" && -f "$unit_dir/$proxy_service" ]] && owned "$file" || conflict "$file"
@@ -53,6 +39,64 @@ select_ws_units() {
     if exists "$ws_managed/haproxy.cfg"; then
         grep -Fxq '# Managed by Nathaya Tunnel (WS frontend v1)' "$ws_managed/haproxy.cfg" || conflict "$ws_managed/haproxy.cfg"
     fi
+}
+
+# This port and unit name are used only to retire historical deployments.
+select_retired_transport() {
+    local file="$unit_dir/$retired_unit" link="$unit_dir/multi-user.target.wants/$retired_unit"
+    local fragment state enabled names candidate fixture recognized=0
+    retired_files=()
+    check_parent_dirs "$file"; check_parent_dirs "$link"
+    fragment=$(unit_property "$retired_unit" FragmentPath) || die "tidak dapat memeriksa $retired_unit"
+    state=$(unit_property "$retired_unit" ActiveState) || die "tidak dapat memeriksa status $retired_unit"
+    if ! exists "$file" && ! exists "$link" && [[ -z "$fragment" && "$state" == inactive ]]; then return 0; fi
+    [[ -z "$fragment" || "$fragment" == "$file" ]] || conflict "$fragment"
+    [[ -f "$file" && ! -L "$file" ]] && owned "$file" || conflict "$file"
+    for fixture in "$source_dir/deployment/legacy/"nathaya-connect{,-pre-redesign,-pre-retirement}.service; do
+        if cmp -s -- "$file" "$fixture"; then recognized=1; break; fi
+    done
+    (( recognized )) || conflict "$file"
+    names=$(unit_property "$retired_unit" Names) || die "tidak dapat memeriksa alias $retired_unit"
+    [[ -z "$names" || "$names" == "$retired_unit" ]] || conflict "$file (alias systemd)"
+    for candidate in "$unit_dir"/*.{wants,requires,upholds}/"$retired_unit"; do
+        if [[ "$candidate" != "$link" ]] && exists "$candidate"; then conflict "$candidate"; fi
+    done
+    enabled=$(unit_property "$retired_unit" UnitFileState) || die "tidak dapat memeriksa enablement $retired_unit"
+    if exists "$link"; then
+        [[ "$enabled" == enabled && -L "$link" && $(readlink -f -- "$link") == "$file" ]] && owned "$link" || conflict "$link"
+        retired_files+=("$link")
+    else
+        [[ "$enabled" == disabled ]] || conflict "$file (enablement tidak dikenal)"
+    fi
+    retired_files+=("$file")
+    candidate="$target/modules/ssh/connect_gateway.py"
+    check_parent_dirs "$candidate"
+    if exists "$candidate"; then
+        [[ -f "$candidate" && ! -L "$candidate" ]] && owned "$candidate" || conflict "$candidate"
+        retired_files+=("$candidate")
+    fi
+    # Rollback starts the restored dependency before restoring the public proxy.
+    managed_units+=("$retired_unit")
+}
+
+check_retired_listener() {
+    local listeners
+    if [[ "$1" == before ]]; then
+        check_listener 8443 "$proxy_service" 0 tcp "$retired_unit"
+    else
+        listeners=$(ss -H -ltn 'sport = :8443') || die 'tidak dapat memeriksa listener transport lama'
+        [[ -z "$listeners" ]] || die 'TCP 8443 masih listening; proses lain tidak dihentikan otomatis.'
+    fi
+}
+
+verify_transport_retired() {
+    local active fragment enabled
+    active=$(unit_property "$retired_unit" ActiveState) || die "tidak dapat memeriksa $retired_unit"
+    fragment=$(unit_property "$retired_unit" FragmentPath) || die "tidak dapat memeriksa lokasi $retired_unit"
+    enabled=$(unit_property "$retired_unit" UnitFileState) || die "tidak dapat memeriksa enablement $retired_unit"
+    [[ "$active" == inactive && -z "$fragment" && ( -z "$enabled" || "$enabled" == not-found ) ]] ||
+        die "unit lama belum sepenuhnya dinonaktifkan: $retired_unit"
+    check_retired_listener after
 }
 
 check_vendor_proxy() {
@@ -72,6 +116,7 @@ check_ws_tls() {
         ws_domain=$(configured_domain) || die "Siapkan DOMAIN di $ws_config atau jalankan instalasi interaktif dengan --set-domain."
     fi
     read_ssh_tls_sni
+    read_ws_aliases
     [[ -n $(domain_resolution "$ws_domain") ]] || die "DNS tidak menghasilkan alamat untuk $ws_domain"
     command -v openssl >/dev/null || die 'OpenSSL diperlukan untuk preflight TLS. Pasang openssl lalu ulangi --check.'
     check_parent_dirs "$ws_cert"; check_parent_dirs "$ws_key"
@@ -151,13 +196,6 @@ check_ws_ports() {
     check_listener 8080 "$proxy_service" "${1:-0}"
     check_listener 18080 "$ws_service" "${1:-0}"
     check_listener 18091 "$ssh_service" "${1:-0}"
-    if (( connect_enabled )); then
-        if (( connect_legacy && ! ${1:-0} )); then
-            check_listener 8443 "$proxy_service" 0 tcp "$connect_service"
-        else
-            check_listener 8443 "$proxy_service" "${1:-0}"
-        fi
-    fi
 }
 
 prepare_proxy_apt() {
@@ -202,13 +240,18 @@ finish_proxy_apt() {
 }
 
 render_proxy() {
-    local cert="$1" line token connect_frontend='# HTTPS CONNECT disabled' sni_route='# No dedicated SSH TLS SNI configured'
-    if (( connect_enabled )); then
-        connect_frontend=$(cat -- "$source_dir/deployment/nathaya-connect.cfg.in") || return 1
-        connect_frontend=${connect_frontend//@CERT@/$cert}
-    fi
+    local cert="$1" line token sni_route='# No dedicated SSH TLS SNI configured'
     if [[ -n "$ssh_tls_sni" ]]; then
         sni_route="use_backend nathaya_internal_tls_ssh if { req.ssl_sni -i $ssh_tls_sni }"
+    fi
+    local alias acl='# No SSH WS aliases configured' alias_sni='# No SSH WS alias SNI'
+    local host_check='http-request deny deny_status 400 unless allowed_host' alias_hosts= alias_sni_check='# No SSH WS alias SNI check'
+    for alias in "${ws_aliases[@]}"; do alias_hosts+=" $alias $alias:80 $alias:443"; done
+    if (( ${#ws_aliases[@]} )); then
+        acl="acl alias_host req.fhdr(host) -i$alias_hosts"
+        alias_sni="use_backend nathaya_internal_tls_web if { req.ssl_sni -i ${ws_aliases[*]} }"
+        alias_sni_check="http-request deny deny_status 400 if { ssl_fc_sni -i ${ws_aliases[*]} } !alias_host"
+        host_check='http-request deny deny_status 400 unless allowed_host or alias_host !web_only ssh_path websocket websocket_conn method_get'
     fi
     local silent_reject='tcp-request content reject if WAIT_END' silent_backend='# No silent fallback'
     if (( ssh_silent_compat )); then
@@ -218,9 +261,10 @@ render_proxy() {
     token=$(cat -- "$stage/ws/relay.key")
     while IFS= read -r line || [[ -n "$line" ]]; do
         line=${line//@DOMAIN@/$ws_domain}; line=${line//@CERT@/$cert}; line=${line//@TOKEN@/$token}
-        line=${line//@SSH_SNI_ROUTE@/$sni_route}
+        line=${line//@SSH_SNI_ROUTE@/$sni_route}; line=${line//@ALIAS_SNI_ROUTE@/$alias_sni}
+        line=${line//@ALIAS_HOST_ACL@/$acl}; line=${line//@HOST_CHECK@/$host_check}
+        line=${line//@ALIAS_SNI_CHECK@/$alias_sni_check}
         line=${line//@SILENT_REJECT@/$silent_reject}; line=${line//@SILENT_BACKEND@/$silent_backend}
-        line=${line//@CONNECT_FRONTEND@/$connect_frontend}
         printf '%s\n' "$line"
     done < "$source_dir/deployment/nathaya-haproxy.cfg.in"
 }
@@ -233,6 +277,8 @@ stage_ws_config() {
         (umask 077; openssl rand -hex 32 > "$stage/ws/relay.key") || die 'gagal membuat kunci relay'
     fi
     printf '%s\n' "$ws_domain" > "$stage/ws/domain"
+    : > "$stage/ws/aliases"
+    if (( ${#ws_aliases[@]} )); then printf '%s\n' "${ws_aliases[@]}" > "$stage/ws/aliases"; fi
     install -m 0644 -- "$tls_source_cert" "$stage/ws/fullchain.pem"
     install -m 0600 -- "$tls_source_key" "$stage/ws/privkey.pem"
     { cat -- "$stage/ws/fullchain.pem"; printf '\n'; cat -- "$stage/ws/privkey.pem"; printf '\n'; } > "$stage/ws/tls.pem"
@@ -245,11 +291,10 @@ stage_ws_config() {
 stage_ws_outputs() {
     local unit name link
     stage_domain_outputs
-    for name in relay.key domain tls.pem haproxy.cfg; do
+    for name in relay.key domain aliases tls.pem haproxy.cfg; do
         inputs+=("$stage/ws/$name"); outputs+=("$ws_managed/$name")
     done
     local -a units=("$ws_service" "$proxy_service")
-    if (( connect_enabled )); then units+=("$connect_service"); fi
     for unit in "${units[@]}"; do
         inputs+=("$stage/deployment/$unit"); outputs+=("$unit_dir/$unit")
         link="$unit_dir/multi-user.target.wants/$unit"
@@ -288,19 +333,6 @@ with socket.create_connection(("127.0.0.1", 18091), timeout=3) as probe:
     with probe.makefile("rb") as reply:
         sys.exit(0 if reply.readline(4) == b"OK\n" else 1)
 ' "$ws_managed/relay.key" >> "$backup/deployment.log" 2>&1 || die 'relay SSH gagal memvalidasi metadata internal'
-}
-
-activate_connect_unit() {
-    runtime_touched[$connect_service]=1
-    unit_action start "$connect_service" || die "gagal memulai $connect_service"
-    [[ $(unit_property "$connect_service" UnitFileState) == enabled && $(unit_property "$connect_service" ActiveState) == active ]] ||
-        die "$connect_service belum enabled/active"
-    check_connect_socket
-}
-
-check_connect_socket() {
-    [[ -S "$connect_socket" && ! -L "$connect_socket" && $(stat -c '%a' -- "$connect_socket") == 660 ]] ||
-        die "Gateway CONNECT tidak membuat socket internal yang aman: $connect_socket"
 }
 
 verify_transport_frontend() {

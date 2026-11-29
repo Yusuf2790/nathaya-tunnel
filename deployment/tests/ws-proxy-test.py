@@ -21,6 +21,18 @@ SPEC = importlib.util.spec_from_file_location('ws_gateway', REPO / 'modules/ssh/
 gateway = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gateway)
 DOMAIN = 'tunnel.example.test'
+ALIAS = 'alias.example.test'
+
+
+class FixtureResolver(aiohttp.abc.AbstractResolver):
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        assert host == ALIAS
+        return [{'hostname': host, 'host': '127.0.0.1', 'port': port,
+                 'family': socket.AF_INET, 'proto': 0, 'flags': 0}]
+
+    async def close(self):
+        pass
+
 BANNER = b'SSH-2.0-NathayaFixture\r\n'
 TOKEN = 'a' * 64  # Fixture only.
 
@@ -88,7 +100,7 @@ async def exercise(work, haproxy, nginx_bin):
     expected_sessions = 4 if strict else 6
     cert, key, pem = (work / n for n in ('cert.pem', 'key.pem', 'tls.pem'))
     subprocess.run(['openssl', 'req', '-x509', '-nodes', '-newkey', 'rsa:2048', '-days', '1',
-                    '-subj', '/CN=' + DOMAIN, '-addext', f'subjectAltName=DNS:{DOMAIN}',
+                    '-subj', '/CN=' + DOMAIN, '-addext', f'subjectAltName=DNS:{DOMAIN},DNS:{ALIAS}',
                     '-keyout', str(key), '-out', str(cert)], check=True, capture_output=True)
     pem.write_bytes(cert.read_bytes() + key.read_bytes())
     captures = []
@@ -109,7 +121,7 @@ async def exercise(work, haproxy, nginx_bin):
     upstream_port = upstream.sockets[0].getsockname()[1]
     raw = await asyncio.start_unix_server(gateway.raw_handler(TOKEN, os.geteuid(), upstream_port),
                                           path=str(work / "raw.sock"))
-    runner = web.AppRunner(gateway.build_app(TOKEN, DOMAIN, upstream_port), access_log=None)
+    runner = web.AppRunner(gateway.build_app(TOKEN, DOMAIN, upstream_port, aliases=[ALIAS]), access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, '127.0.0.1', 0)
     await site.start()
@@ -135,7 +147,13 @@ async def exercise(work, haproxy, nginx_bin):
         for sock in (ws_port, tls_port, web_port):
             sock.bind(('127.0.0.1', 0))
         http, https, extra_http = [sock.getsockname()[1] for sock in (ws_port, tls_port, web_port)]
-    template = (REPO / 'deployment/nathaya-haproxy.cfg.in').read_text()
+    (work / 'ws').mkdir()
+    (work / 'ws/relay.key').write_text(TOKEN + '\n')
+    template = subprocess.check_output([
+        'bash', '-ec', 'source ./install-dashboard.sh; stage=$1; ws_domain=$2; '
+        'ws_aliases=("$3"); ssh_tls_sni=; ssh_silent_compat=$4; render_proxy "$5"',
+        'fixture', str(work), DOMAIN, ALIAS, str(int(not strict)), str(pem)
+    ], cwd=REPO, text=True)
     renderer_spec = importlib.util.spec_from_file_location('render_stack', REPO / 'deployment/render-stack.py')
     renderer = importlib.util.module_from_spec(renderer_spec)
     renderer_spec.loader.exec_module(renderer)
@@ -147,17 +165,11 @@ async def exercise(work, haproxy, nginx_bin):
            .replace('/run/nathaya-haproxy/', str(work) + '/')
            .replace('/run/nathaya-ws/', str(work) + '/')
            .replace('/run/nathaya-nginx/', str(work) + '/')
-           .replace('@SILENT_REJECT@', 'tcp-request content reject if WAIT_END' if strict
-                    else 'tcp-request content reject if WAIT_END { req.len gt 0 }')
-           .replace('@SILENT_BACKEND@', '# strict' if strict else 'default_backend nathaya_ssh_raw')
-           .replace('@CONNECT_FRONTEND@', '# CONNECT disabled in this fixture')
-           .replace('@SSH_SNI_ROUTE@', '')
            .replace('[::]:80 v4v6', f'127.0.0.1:{http}')
            .replace('[::]:443 v4v6', f'127.0.0.1:{https}')
            .replace('[::]:8080 v4v6', f'127.0.0.1:{extra_http}')
            .replace('dst_port 8080', f'dst_port {extra_http}')
-           .replace('dst_port 443', f'dst_port {https}')
-           .replace('@DOMAIN@', DOMAIN).replace('@TOKEN@', TOKEN).replace('@CERT@', str(pem)))
+           .replace('dst_port 443', f'dst_port {https}'))
     config = work / 'haproxy.cfg'
     config.write_text(cfg)
     process = nginx_process = None
@@ -261,7 +273,8 @@ async def exercise(work, haproxy, nginx_bin):
         tls.check_hostname = False
         headers = {'Host': DOMAIN, 'X-Forwarded-For': '198.51.100.9', 'X-Real-IP': '198.51.100.9',
                    'X-Nathaya-Source-IP': '198.51.100.9', 'X-Nathaya-Relay-Auth': 'client-value'}
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as client:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8),
+                                         connector=aiohttp.TCPConnector(resolver=FixtureResolver())) as client:
             async with client.get(f'http://127.0.0.1:{http}/ordinary', headers=headers, allow_redirects=False) as r:
                 assert r.status == 308 and r.headers['Location'] == 'https://' + DOMAIN + '/ordinary'
             async with client.get(f'http://127.0.0.1:{extra_http}/', headers=headers, allow_redirects=False) as r:
@@ -274,9 +287,20 @@ async def exercise(work, haproxy, nginx_bin):
                     assert await ws.receive_bytes(timeout=3) == BANNER
                     await ws.send_bytes(b'fixture SSH bytes')
                     assert await ws.receive_bytes(timeout=3) == b'fixture SSH bytes'
+            alias_tls = ssl.create_default_context(cafile=str(cert))
+            async with client.ws_connect(f'ws://127.0.0.1:{http}/', headers={'Host': ALIAS}) as ws:
+                assert await ws.receive_bytes(timeout=3) == BANNER
+            async with client.ws_connect(f'wss://{ALIAS}:{https}/', headers={'Host': ALIAS}, ssl=alias_tls) as ws:
+                assert await ws.receive_bytes(timeout=3) == BANNER
+            async with client.get(f'http://127.0.0.1:{http}/', headers={'Host': ALIAS}, allow_redirects=False) as r:
+                assert r.status == 400
+            expected_sessions += 2
             expected = f'NATHAYA1 {TOKEN} 127.0.0.1\n'.encode()
             assert captures == [expected] * expected_sessions, captures
-            rejected = [(f'ws://127.0.0.1:{http}/wrong', headers, 404),
+            rejected = [(f'wss://{ALIAS}:{https}/vless', {'Host': DOMAIN}, 400),
+                        (f'wss://127.0.0.1:{https}/vless', {'Host': ALIAS}, 400),
+                        (f'ws://127.0.0.1:{http}/', {'Host': ALIAS + ':8080'}, 400),
+                        (f'ws://127.0.0.1:{http}/wrong', headers, 404),
                         (f'ws://127.0.0.1:{http}/?x=y', headers, 404),
                         (f'ws://127.0.0.1:{http}/ssh', headers, 404),  # Obsolete SSH path.
                         (f'ws://127.0.0.1:{extra_http}/', headers, 404),

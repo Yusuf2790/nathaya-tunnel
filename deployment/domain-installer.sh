@@ -78,7 +78,6 @@ setup_domain() {
     while IFS= read -r answer; do printf '  - %s\n' "$answer"; done <<< "$dns"
     printf '\n  TCP %s : SSH langsung\n  TCP 80  : SSH TCP dan WS /\n  TCP 443 : SSH TLS dan WSS /\n' "$ssh_ports_display"
     printf '  TCP 8080: HTTP redirect\n  TCP 1194 / UDP 2200: OpenVPN\n'
-    if exists "$connect_key"; then printf '  TCP 8443: HTTPS CONNECT (opsional)\n'; fi
     while true; do
         IFS= read -r -p '  Gunakan domain ini? [y/n]: ' answer || cancel_setup
         case "${answer,,}" in y) requested_domain=$value; return 0 ;; n) cancel_setup ;; esac
@@ -100,8 +99,31 @@ read_ssh_tls_sni() {
     [[ -n $(domain_resolution "$ssh_tls_sni") ]] || die "DNS belum menghasilkan alamat untuk $ssh_tls_sni"
 }
 
+read_ws_aliases() {
+    ws_aliases=()
+    check_parent_dirs "$ws_alias_file"
+    if ! exists "$ws_alias_file"; then return 0; fi
+    [[ -f "$ws_alias_file" && ! -L "$ws_alias_file" && -r "$ws_alias_file" ]] && owned "$ws_alias_file" || conflict "$ws_alias_file"
+    local mode alias seen
+    mode=$(stat -c '%a' -- "$ws_alias_file") || conflict "$ws_alias_file"
+    (( (8#$mode & 0022) == 0 )) || conflict "$ws_alias_file"
+    [[ $(stat -c '%s' -- "$ws_alias_file") -le 8192 ]] || die "Daftar alias terlalu besar: $ws_alias_file"
+    while IFS= read -r alias || [[ -n "$alias" ]]; do
+        [[ -n "$alias" && "$alias" != \#* ]] || continue
+        alias=${alias,,}
+        valid_domain "$alias" && [[ "$alias" != "$ws_domain" && "$alias" != "$ssh_tls_sni" ]] ||
+            die "Alias harus hostname DNS yang berbeda dari DOMAIN dan SNI SSH: $ws_alias_file"
+        for seen in "${ws_aliases[@]}"; do
+            [[ "$seen" != "$alias" ]] || die "Alias duplikat: $alias"
+        done
+        (( ${#ws_aliases[@]} < 16 )) || die 'Maksimal 16 alias SSH WS/WSS.'
+        [[ -n $(domain_resolution "$alias") ]] || die "DNS tidak menghasilkan alamat untuk $alias"
+        ws_aliases+=("$alias")
+    done < "$ws_alias_file"
+}
+
 valid_tls_pair() {
-    local cert key mode cert_pub key_pub
+    local cert key mode cert_pub key_pub alias
     cert=$(readlink -f -- "$1") && key=$(readlink -f -- "$2") &&
         [[ -f "$cert" && -r "$cert" && -s "$cert" && -f "$key" && -r "$key" && -s "$key" ]] || return 1
     owned "$cert" && owned "$key" || return 1
@@ -111,6 +133,9 @@ valid_tls_pair() {
     if [[ -n "${ssh_tls_sni:-}" ]]; then
         openssl verify -verify_hostname "$ssh_tls_sni" -purpose sslserver -partial_chain -trusted "$cert" "$cert" >/dev/null 2>&1 || return 1
     fi
+    for alias in "${ws_aliases[@]}"; do
+        openssl verify -verify_hostname "$alias" -purpose sslserver -partial_chain -trusted "$cert" "$cert" >/dev/null 2>&1 || return 1
+    done
     cert_pub=$(openssl x509 -in "$cert" -pubkey -noout 2>/dev/null) &&
         key_pub=$(openssl pkey -in "$key" -passin pass: -pubout 2>/dev/null) &&
         [[ -n "$cert_pub" && "$cert_pub" == "$key_pub" ]] || return 1
@@ -130,7 +155,7 @@ choose_tls() {
 }
 
 missing_tls() {
-    die "TLS belum siap untuk $ws_domain${ssh_tls_sni:+ dan SNI SSH $ssh_tls_sni}. Sediakan $ws_cert dan $ws_key atau lineage Certbot yang valid. Jika TCP 80 tidak bebas/terjangkau, terbitkan via DNS-01 (plugin/kredensial dikelola admin). Installer tidak menghentikan layanan lain."
+    die "TLS belum siap untuk $ws_domain${ssh_tls_sni:+ dan SNI SSH $ssh_tls_sni}. Pastikan sertifikat mencakup semua alias yang dikonfigurasi. Sediakan $ws_cert dan $ws_key atau lineage Certbot yang valid. Jika TCP 80 tidak bebas/terjangkau, terbitkan via DNS-01 (plugin/kredensial dikelola admin). Installer tidak menghentikan layanan lain."
 }
 
 confirm_issuance() {
@@ -153,8 +178,10 @@ issue_ws_certificate() {
     # Recheck immediately; no service is stopped to free the challenge port.
     check_listener 80 "$proxy_service"
     [[ ! -f "$unit_dir/$proxy_service" ]] || missing_tls
+    local alias
     local -a domains=(-d "$ws_domain")
     if [[ -n "$ssh_tls_sni" ]]; then domains+=(-d "$ssh_tls_sni"); fi
+    for alias in "${ws_aliases[@]}"; do domains+=(-d "$alias"); done
     certbot certonly --standalone --non-interactive --agree-tos --email "$certbot_email" \
         --cert-name "nathaya-$ws_domain" "${domains[@]}" > "$backup/certbot.log" 2>&1 ||
         die "Penerbitan Let’s Encrypt gagal; cek DNS/akses publik TCP 80 dan $backup/certbot.log"
