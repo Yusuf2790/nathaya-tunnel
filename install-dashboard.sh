@@ -13,7 +13,7 @@ app_files=(
     modules/dashboard/{dashboard.sh,traffic.sh,traffic.py,ports.sh}
     modules/stack/badvpn.py
     modules/menu/{domain,main,set_domain,ssh}.sh
-    modules/ssh/{backend,ws_gateway,connect_gateway}.py
+    modules/ssh/{backend,ws_gateway,connect_gateway,transport}.py
 )
 deploy_files=(deployment/menu deployment/nathaya-login.sh "deployment/$service" "deployment/$timer")
 local_uid=0
@@ -28,10 +28,13 @@ set_paths() {
     timer_link="$unit_dir/timers.target.wants/$timer"
     ssh_link="$unit_dir/multi-user.target.wants/$ssh_service"
     ssh_ports_file="$base/etc/nathaya-tunnel/ssh-ports.conf"
+    ssh_banner_file="$base/etc/issue.net"
     ws_config="$base/etc/nathaya-tunnel/config.conf"
     ws_managed="$base/etc/nathaya-tunnel/managed-ws"
     ws_runtime="$base/run/nathaya-ssh"
     ws_raw_socket="$base/run/nathaya-ws/raw.sock"
+    nginx_runtime="$base/run/nathaya-nginx"
+    ssh_silent_compat_file="$base/etc/nathaya-tunnel/ssh-silent-compat.conf"
     ssh_tls_sni_file="$base/etc/nathaya-tunnel/ssh-tls-sni.conf"
     ws_cert="$base/etc/nathaya-tunnel/tls/fullchain.pem"
     ws_key="$base/etc/nathaya-tunnel/tls/privkey.pem"
@@ -61,6 +64,7 @@ Pemakaian: bash install-dashboard.sh [--check] [--enable-login-menu] [--set-doma
   --enable-ssh         Kompatibilitas; SSH 109 dan WS/WSS 80/443 selalu dipasang.
   --set-domain         Tampilkan setup interaktif untuk mengganti domain.
   --use-certbot        Prioritaskan lineage Certbot yang valid (termasuk saat pembaruan).
+  --rotate-relay-key   Ganti kunci relay internal secara transaksional (memerlukan restart).
 USAGE
 }
 
@@ -109,7 +113,9 @@ validate_host() {
 validate_sources() {
     local f
     for f in "${app_files[@]}" "${staged_deployment[@]}" deployment/nathaya-haproxy.cfg.in deployment/nathaya-connect.cfg.in deployment/render-stack.py \
-        deployment/legacy/{nathaya-ws,nathaya-haproxy,nathaya-connect}.service; do
+        deployment/ssh-banner.html \
+        deployment/legacy/{nathaya-ws,nathaya-haproxy,nathaya-connect}.service \
+        deployment/legacy/{nathaya-nginx,nathaya-ws,nathaya-connect}-pre-redesign.service; do
         [[ -f "$source_dir/$f" && ! -L "$source_dir/$f" && -r "$source_dir/$f" ]] ||
             die "file sumber hilang, bukan file biasa, atau tidak terbaca: $f"
     done
@@ -407,8 +413,9 @@ deploy() {
     unit_action start "$timer" || die "gagal memulai $timer"
     [[ $(unit_property "$timer" UnitFileState) == enabled ]] || die "$timer belum aktif saat boot (enabled)"
     [[ $(unit_property "$timer" ActiveState) == active ]] || die "$timer tidak berjalan (active)"
-    # Keep direct SSH running while validating the replacement frontends.
+    # Do not stop a working direct SSH listener until the frontend units start.
     activate_stack
+    if (( connect_enabled )); then activate_connect_unit; fi
     activate_ws_units
     if (( restart_ssh )); then
         runtime_touched[$ssh_service]=1
@@ -418,9 +425,9 @@ deploy() {
     fi
     activate_ssh_unit
     check_ssh_ports 1
-    check_ws_ports 1
     verify_relay
-    if (( connect_enabled )); then activate_connect_unit; fi
+    check_ws_ports 1
+    verify_transport_frontend
     deployment_started=0
 }
 
@@ -428,7 +435,7 @@ main() {
     local mode_install=install request_login=0 login_enabled=0 option ws_domain= vendor_fresh=0 badvpn_enabled=0
     local -a stack_units=() vendor_added=()
     local set_domain=0 use_certbot=0 requested_domain= certbot_email= tls_source_cert= tls_source_key= ssh_tls_sni=
-    local fresh_ports=0 ssh_ports_display= connect_enabled=0 connect_legacy=0
+    local fresh_ports=0 ssh_ports_display= connect_enabled=0 connect_legacy=0 ssh_silent_compat=0 rotate_relay=0
     local -a ssh_ports=()
     local -a packages=() managed_units=() staged_deployment=()
     local backup= stage= pending_temp= backup_count=0 deployment_started=0 units_touched=0 lock_fd
@@ -441,6 +448,7 @@ main() {
             --enable-login-menu) request_login=1 ;;
             --set-domain) set_domain=1 ;;
             --use-certbot) use_certbot=1 ;;
+            --rotate-relay-key) rotate_relay=1 ;;
             --enable-ssh) : ;;  # Compatibility only; all SSH routes are mandatory.
             *) die "opsi tidak dikenal: $option (lihat --help)" ;;
         esac
@@ -492,6 +500,9 @@ main() {
     issue_ws_certificate
     stage_ws_config
     stage_stack
+    if (( ! ssh_silent_compat )); then
+        printf 'Mode ketat TCP 80/TLS 443: klien SSH server-first gunakan 109/143 atau SNI SSH khusus.\n' >&2
+    fi
     deploy
     printf 'Dashboard terpasang: %s. Jalankan menu.\n' "$target"
     printf 'Timer %s: enabled, active. Login otomatis: %s.\n' "$timer" "$login_enabled"
@@ -508,6 +519,7 @@ main() {
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    set +x  # Never trace renderer substitutions or credentials.
     set -euo pipefail
     set_paths
     main "$@"

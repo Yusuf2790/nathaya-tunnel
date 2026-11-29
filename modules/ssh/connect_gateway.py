@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Authenticated CONNECT from HAProxy over a private Unix socket."""
+"""Authenticated HTTP CONNECT forwarded by HAProxy over a private Unix socket."""
 import asyncio
 import base64
 import binascii
 import grp
-import ipaddress
 import os
 from pathlib import Path
 import pwd
 import re
 import secrets
-import socket
-import struct
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import transport as tr
+
+STATUS = {200: b'Connection Established', 400: b'Bad Request', 403: b'Forbidden',
+          407: b'Proxy Authentication Required', 502: b'Bad Gateway'}
 
 
 def request_status(raw, authority, password):
@@ -46,108 +50,83 @@ STATUS = {200: b'Connection Established', 400: b'Bad Request', 403: b'Forbidden'
           407: b'Proxy Authentication Required', 502: b'Bad Gateway', 503: b'Service Unavailable'}
 
 
-async def trusted_proxy_ip(reader, writer, trusted_uid):
-    sock = writer.get_extra_info('socket')
-    if sock is None or sock.family != socket.AF_UNIX:
-        raise ValueError('Expected Unix socket peer')
-    _, uid, _ = struct.unpack('iII', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-    if uid != trusted_uid:
-        raise ValueError('Unexpected proxy peer')
-    magic, version, family, size = struct.unpack('!12sBBH', await reader.readexactly(16))
-    length = {0x11: 4, 0x21: 16}.get(family)
-    if magic != b'\r\n\r\n\x00\r\nQUIT\n' or version != 0x21 or length is None or not 2 * length + 4 <= size <= 512:
-        raise ValueError('Invalid PROXY v2 TCP metadata')
-    addresses = await reader.readexactly(size)
-    return str(ipaddress.ip_address(addresses[:length])).encode('ascii')
-
-
-def handler(authority, password, relay_key, trusted_uid, upstream_port=18091):
-    slots = asyncio.Semaphore(64)
+def handler(authority, password, relay_key, trusted_uid, upstream_port=18091, pool=None):
+    pool = pool if pool is not None else tr.Pool('connect', 32)
 
     async def connect(reader, client):
         async def respond(code):
-            client.write(b'HTTP/1.1 %d %s\r\n' % (code, STATUS[code]))
+            headers = b'HTTP/1.1 %d %s\r\n' % (code, STATUS[code])
             if code == 407:
-                client.write(b'Proxy-Authenticate: Basic realm="Nathaya"\r\n')
+                headers += b'Proxy-Authenticate: Basic realm="Nathaya"\r\n'
             if code != 200:
-                client.write(b'Connection: close\r\nContent-Length: 0\r\n')
-            client.write(b'\r\n')
-            await asyncio.wait_for(client.drain(), 3)
+                headers += b'Connection: close\r\nContent-Length: 0\r\n'
+            await tr.write_to(client, headers + b'\r\n')
 
-        async def pipe(source, dest):
-            while data := await asyncio.wait_for(source.read(32768), 900):
-                dest.write(data)
-                await asyncio.wait_for(dest.drain(), 30)
-
-        upstream = None
-        tasks = []
-        try:
-            if slots.locked():
-                return
-            async with slots:
-                ip = await asyncio.wait_for(trusted_proxy_ip(reader, client, trusted_uid), 3)
-                try:
-                    raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 8)
-                except (asyncio.LimitOverrunError, asyncio.IncompleteReadError):
-                    await respond(400)
-                    return
-                status = request_status(raw, authority, password)
-                if status != 200:
-                    await respond(status)
-                    return
-                try:
-                    reply, upstream = await asyncio.wait_for(asyncio.open_connection('127.0.0.1', upstream_port), 3)
-                    upstream.write(b'NATHAYA1 ' + relay_key + b' ' + ip + b'\n')
-                    await asyncio.wait_for(upstream.drain(), 3)
-                    if await asyncio.wait_for(reply.readexactly(3), 3) != b'OK\n':
-                        raise OSError('relay rejected metadata')
-                except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError):
-                    await respond(502)
-                    return
-                await respond(200)
-                tasks = [asyncio.create_task(pipe(reader, upstream)), asyncio.create_task(pipe(reply, client))]
-                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.TimeoutError):
-            pass
-        finally:
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            if upstream is not None:
-                upstream.close()
+        if not pool.enter():
             client.close()
-
+            return
+        upstream = None
+        try:
+            peer = await asyncio.wait_for(tr.proxy_ip(reader, client, trusted_uid), tr.HANDSHAKE)
+            try:
+                raw = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 8)
+            except (asyncio.LimitOverrunError, asyncio.IncompleteReadError):
+                tr.event('connect', 'invalid_http_request')
+                await respond(400)
+                return
+            status = request_status(raw, authority, password)
+            if status != 200:
+                tr.event('connect', {400: 'invalid_http_request', 403: 'invalid_authority',
+                                     407: 'proxy_authentication_failed'}[status])
+                await respond(status)
+                return
+            try:
+                incoming, upstream = await tr.open_relay(relay_key, peer, upstream_port)
+                identification = await tr.ssh_identification(incoming)
+            except tr.Failure as exc:
+                tr.event('connect', exc.args[0])
+                await respond(502)
+                return
+            await respond(200)
+            await tr.write_to(client, identification)
+            await tr.pumps(tr.pipe(reader, upstream), tr.pipe(incoming, client), half_close=True)
+        except tr.Failure as exc:
+            tr.event('connect', exc.args[0])
+        except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+            tr.event('connect', 'handshake_failed_or_disconnect')
+        finally:
+            try:
+                client.close()
+                if upstream is not None:
+                    await tr.close_writer(upstream)
+            finally:
+                pool.leave()
     return connect
 
 
 async def main():
+    stop = tr.stop_signal()
     directory = Path(os.environ['CREDENTIALS_DIRECTORY'])
-    relay_key = (directory / 'relay').read_bytes().strip()
+    relay_key = (directory / 'relay').read_text(encoding='ascii').strip()
     password = (directory / 'proxy_auth').read_bytes().strip()
     authority = (directory / 'domain').read_bytes().strip().lower() + b':109'
-    if not re.fullmatch(rb'[a-f0-9]{64}', relay_key) or not re.fullmatch(rb'[a-f0-9]{48,128}', password):
-        raise ValueError('Invalid Nathaya CONNECT credentials')
-    runtime = Path('/run/nathaya-connect')
-    proxy = pwd.getpwnam('haproxy')
-    proxy_group = grp.getgrnam('haproxy').gr_gid
-    os.chown(runtime, -1, proxy_group)
-    path = runtime / 'proxy.sock'
-    server = await asyncio.start_unix_server(handler(authority, password, relay_key, proxy.pw_uid),
-                                             path=str(path), limit=8192)
+    if not re.fullmatch('[a-f0-9]{64}', relay_key) or not re.fullmatch(rb'[a-f0-9]{48,128}', password):
+        raise ValueError('invalid_connect_credentials')
+    proxy_uid = pwd.getpwnam('haproxy').pw_uid
+    group = grp.getgrnam('haproxy').gr_gid
+    path = Path('/run/nathaya-connect/proxy.sock')
+    pool = tr.Pool('connect', 32)
+    server = await tr.unix_server(path, group, handler(authority, password, relay_key, proxy_uid, pool=pool))
     try:
-        os.chown(path, -1, proxy_group)
-        path.chmod(0o660)
-        async with server:
-            if addr := os.environ.get('NOTIFY_SOCKET'):
-                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
-                    notifier.connect('\0' + addr[1:] if addr.startswith('@') else addr)
-                    notifier.sendall(b'READY=1')
-            await server.serve_forever()
+        tr.notify_ready()
+        tr.event('connect', 'startup')
+        await stop.wait()
     finally:
         server.close()
         await server.wait_closed()
         path.unlink(missing_ok=True)
+        await pool.shutdown()
+        tr.event('connect', 'shutdown')
 
 
 if __name__ == '__main__':

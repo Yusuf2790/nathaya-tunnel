@@ -24,9 +24,10 @@ frontend nathaya_tcp80
     acl http_method req.payload(0,0) -m reg "^[A-Z]{3,16} "
     acl http_request req.proto_http
     tcp-request content accept if raw_ssh or http_method or http_request
-    tcp-request content reject if WAIT_END { req.len gt 0 }
+    @SILENT_REJECT@
     use_backend nathaya_internal_http if http_method or http_request
-    default_backend nathaya_ssh_raw
+    use_backend nathaya_ssh_raw if raw_ssh
+    @SILENT_BACKEND@
 
 frontend nathaya_tls_mux
     mode tcp
@@ -68,11 +69,11 @@ frontend nathaya_tls_inspect
     acl http_method req.payload(0,0) -m reg "^[A-Z]{3,16} "
     acl http_request req.proto_http
     acl http_alpn ssl_fc_alpn -i http/1.1
-    tcp-request content accept if raw_ssh or http_method or http_request
-    tcp-request content reject if WAIT_END { req.len gt 0 }
+    tcp-request content accept if http_alpn or raw_ssh or http_method or http_request
+    @SILENT_REJECT@
+    use_backend nathaya_internal_http if http_alpn or http_method or http_request
     use_backend nathaya_ssh_raw if raw_ssh
-    use_backend nathaya_internal_http if http_method or http_request or http_alpn
-    default_backend nathaya_ssh_raw
+    @SILENT_BACKEND@
 
 frontend nathaya_ssh_tls
     mode tcp
@@ -114,27 +115,25 @@ frontend nathaya_public
     http-request deny deny_status 404 if !upgrade_present !xray_grpc
     http-request deny deny_status 400 if !upgrade_present xray_grpc !grpc_type
     http-request deny deny_status 400 if !upgrade_present xray_grpc !method_post
-    use_backend nathaya_gateway if upgrade_present ssh_path
-    use_backend nathaya_xray_ws if upgrade_present xray_ws secure_frontend
-    use_backend nathaya_xray_grpc if !upgrade_present xray_grpc secure_frontend
+    use_backend nathaya_nginx_ws if upgrade_present ssh_path
+    use_backend nathaya_nginx_ws if upgrade_present xray_ws secure_frontend
+    use_backend nathaya_nginx_grpc if !upgrade_present xray_grpc secure_frontend
 
-backend nathaya_gateway
-    http-request del-header Forwarded
-    http-request del-header X-Forwarded-For
-    http-request del-header X-Real-IP
-    http-request set-header X-Nathaya-Source-IP %[src]
-    http-request set-header X-Nathaya-Relay-Auth @TOKEN@
-    server ws_gateway 127.0.0.1:18080
-
-backend nathaya_xray_ws
+backend nathaya_nginx_ws
     http-request del-header Forwarded
     http-request del-header X-Real-IP
     http-request set-header X-Forwarded-For %[src]
-    server nginx_ws 127.0.0.1:1010
+    http-request del-header X-Nathaya-Source-IP
+    http-request del-header X-Nathaya-Relay-Auth
+    http-request set-header X-Nathaya-Source-IP %[src] if { path -m str / }
+    http-request set-header X-Nathaya-Relay-Auth @TOKEN@ if { path -m str / }
+    server nginx_ws unix@/run/nathaya-nginx/ws.sock
 
-backend nathaya_xray_grpc
+backend nathaya_nginx_grpc
     timeout server 1h
     http-request del-header Forwarded
     http-request del-header X-Real-IP
+    http-request del-header X-Nathaya-Source-IP
+    http-request del-header X-Nathaya-Relay-Auth
     http-request set-header X-Forwarded-For %[src]
-    server nginx_grpc 127.0.0.1:1013 proto h2
+    server nginx_grpc unix@/run/nathaya-nginx/grpc.sock proto h2

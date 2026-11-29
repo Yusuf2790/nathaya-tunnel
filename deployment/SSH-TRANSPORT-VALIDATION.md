@@ -1,0 +1,92 @@
+# Gerbang rilis SSH transport v1.1
+
+Belum valid untuk produksi sampai fixture Linux dan uji VM lulus. Penyebab
+kegagalan aplikasi tertentu belum dikonfirmasi. Gateway yang memberi `101`
+lalu mengirim SSH mentah bukan WebSocket RFC 6455; sukses HTTP `101` atau
+terbacanya `SSH-2.0` juga bukan bukti login maupun forwarding berhasil.
+Gunakan WS biner standar, bukan payload raw-after-HTTP atau Host pihak ketiga.
+
+## Update dan rollback
+
+- **Fresh install:** ikuti bagian persiapan domain, Xray, dan OpenVPN di README.
+  Jalankan `sudo bash install-dashboard.sh --check`, lalu
+  `sudo bash install-dashboard.sh` pada VM uji. Jangan mengubah akses admin.
+- **VPS lama, tanpa instal ulang OS:** simpan snapshot VM, periksa branch/path
+  checkout dan pastikan ada akses admin alternatif. Baca bagian kompatibilitas
+  port 80/443 di README. Jika klien lama menunggu banner, gunakan 109/143,
+  SNI SSH khusus yang tercakup sertifikat, atau aktifkan konfigurasi kompatibilitas
+  sebelum update. Jalankan `--check` lalu installer dari checkout yang sama.
+  Jangan salin hanya file Python: template, kredensial, unit dan proxy perlu
+  diganti bersama. Jadwalkan maintenance window: gateway yang restarting akan
+  memutus tunnel. Daftar port direct pilihan admin dipertahankan. Untuk legacy
+  109-only, cek TCP 143 bebas sebelum menambahkan `143` pada `ssh-ports.conf`
+  dan simpan salinan konfigurasi admin sebelum mengubahnya.
+- Rollback otomatis menggunakan file dan status unit dari transaksi tersebut;
+  periksa log root di `/var/backups/nathaya-install.*`. Snapshot VM adalah
+  rollback untuk update yang sudah sukses atau proses yang terhenti paksa.
+  Sertifikat yang diterbitkan, paket sistem, dan data runtime bukan objek
+  rollback unit/file. Simpan cadangan secara terbatas karena memuat kunci.
+- Rotasi relay internal: `sudo bash install-dashboard.sh --rotate-relay-key`
+  dalam maintenance window. Penggantian file dan restart terkoordinasi oleh
+  transaksi installer. Rotasi ini tidak mengganti kredensial HTTPS CONNECT atau
+  akun SSH. Jangan mengedit `managed-ws/relay.key` atau HAProxy secara terpisah.
+
+## Fixture Linux (tidak memodifikasi VPS)
+
+Simpan buffer di editor dahulu; dari root checkout jalankan:
+
+```sh
+git status --short
+git diff --check
+git diff
+bash -n install-dashboard.sh
+for f in deployment/*-installer.sh deployment/tests/*.sh; do bash -n "$f" || exit; done
+python3 -B deployment/tests/stack-render-test.py
+python3 -B deployment/tests/ssh-backend-test.py
+timeout 90s python3 -B deployment/tests/ws-proxy-test.py
+NATHAYA_TEST_STRICT=1 timeout 90s python3 -B deployment/tests/ws-proxy-test.py
+timeout 60s python3 -B deployment/tests/connect-gateway-test.py
+bash deployment/tests/installer-smoke.sh
+```
+
+Fixture HAProxy/Nginx butuh paket `haproxy`, `nginx` (HTTP/2), `openssl`,
+`python3-aiohttp` dan `python3-h2`. Jalankan non-root. Fixture installer
+memalsukan systemd; fixture relay bukan login Dropbear. Sertakan file untracked
+dalam review Git. Jangan tampilkan isi konfigurasi/backup yang menyimpan rahasia.
+
+## VM13775 atau VM systemd yang disetujui
+
+1. Setelah fresh install dan setelah upgrade, buat minimal satu akun uji lalu
+   jalankan `sudo bash deployment/tests/transport-live-check.sh`. Ulangi setelah
+   reboot dan setelah renewal sertifikat (`certbot renew --dry-run` bila sesuai).
+   Periksa TCP/UDP dan IPv4/IPv6 dari mesin lain yang berizin; jalur Unix dan
+   loopback tidak boleh diakses dari luar. Periksa firewall yang sudah ada;
+   jangan buka 18080/18091/10001–10008; 1010/1013 tidak dibutuhkan.
+2. Login melalui direct 109 dan 143, TCP 80, SSH TLS 443, WS/WSS `/`, dan
+   CONNECT TLS 8443 bila diaktifkan. Gunakan target forwarding uji yang diizinkan.
+   Pada CONNECT: proxy HTTPS dengan sertifikat diverifikasi, Basic `nathaya`,
+   tujuan `DOMAIN:109`, dan password SSH terpisah. Uji password salah, permintaan
+   shell/PTY, header Host salah, auth relay salah, dan sumber palsu; cek pencatatan
+   sumber pelanggan dari alamat IPv4/IPv6 yang diketahui. Uji ukuran pesan WS
+   berlebih dan putus sambung agar slot dilepas.
+3. Uji Create, Trial, Renew, Delete, expiry, Lock/Unlock; uji data tetap ada
+   setelah upgrade/reinstall. Uji sesi paralel dan IP berbeda; **Limit IP dan
+   batas sesi per akun belum ditegakkan oleh backend saat ini**, jadi jangan
+   menandai keduanya atau auto-lock berbasis pelanggaran sebagai lulus.
+   Cek banner login dan bandingkan `/etc/issue.net` sebelum/sesudah reinstall.
+4. Uji login dan transfer VMess, VLESS, Trojan, dan Shadowsocks lewat WS dan
+   gRPC (termasuk upload lebih dari 1 MiB), serta OpenVPN TCP dan UDP. Uji
+   restart gateway, refresh sertifikat, dan rollback dengan kesalahan terkontrol
+   pada VM terpisah. Catat status layanan dan cek kembali akses admin.
+5. Uji NetMod, HTTP Custom, dan HTTP Injector per versi aplikasi; catat apakah
+   klien memulai SSH atau menunggu banner, transport yang dipilih, dan fase gagal.
+   Bandingkan RSS, CPU, FD, throughput dan waktu handshake sebelum/sesudah pada
+   512 MB dan 1 GB. Belum ada hasil benchmark.
+
+Troubleshooting: `sudo journalctl -u nathaya-ws -u nathaya-connect -u nathaya-nginx -u nathaya-haproxy --since '-15 min'`.
+Cari `invalid_host`, `invalid_websocket_handshake`, `proxy_authentication_failed`,
+`relay_authentication_failed`, `upstream_timeout`, dan `resource_limit_reached`.
+Saat melaporkan, hapus alamat dan metadata privat. Batasi log debug dan jangan
+unggah config HAProxy yang memuat token internal. `502` pada CONNECT bisa
+berarti relay menolak, backend penuh, atau tidak ada worker SSH yang mengirim
+identifikasi (misalnya tidak ada akun aktif), bukan kredensial proxy salah.

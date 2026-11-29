@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local HAProxy + aiohttp integration; ephemeral ports, synthetic relay, no systemd."""
+"""Local HAProxy + Nginx + aiohttp integration; ephemeral ports, synthetic relay, no systemd."""
 import asyncio
 import importlib.util
 import os
@@ -29,13 +29,20 @@ async def h2_fixture(reader, writer):
     conn = H2Connection(H2Configuration(client_side=False, header_encoding='ascii'))
     conn.initiate_connection()
     writer.write(conn.data_to_send())
+    incoming = {}
     try:
         while data := await reader.read(65535):
             for event in conn.receive_data(data):
                 if isinstance(event, RequestReceived):
-                    path = dict(event.headers)[':path'].encode()
+                    incoming[event.stream_id] = [dict(event.headers)[':path'].encode(), 0]
+                elif isinstance(event, DataReceived):
+                    incoming[event.stream_id][1] += len(event.data)
+                    conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                elif isinstance(event, StreamEnded):
+                    path, size = incoming.pop(event.stream_id)
                     conn.send_headers(event.stream_id, [(':status', '200'), ('content-type', 'application/grpc')])
-                    conn.send_data(event.stream_id, path, end_stream=True)
+                    conn.send_data(event.stream_id, path + b':' + str(size).encode())
+                    conn.send_headers(event.stream_id, [('grpc-status', '0')], end_stream=True)
             writer.write(conn.data_to_send())
             await writer.drain()
     finally:
@@ -43,7 +50,7 @@ async def h2_fixture(reader, writer):
         await writer.wait_closed()
 
 
-async def grpc_path(https, tls, path):
+async def grpc_path(https, tls, path, size=0):
     tls.set_alpn_protocols(['http/1.1', 'h2'])
     reader, writer = await asyncio.open_connection('127.0.0.1', https, ssl=tls)
     try:
@@ -51,11 +58,12 @@ async def grpc_path(https, tls, path):
         conn = H2Connection(H2Configuration(client_side=True, header_encoding='ascii'))
         conn.initiate_connection()
         conn.send_headers(1, [(':method', 'POST'), (':authority', DOMAIN), (':path', path),
-                              (':scheme', 'https'), ('content-type', 'application/grpc')], end_stream=True)
+                              (':scheme', 'https'), ('content-type', 'application/grpc')], end_stream=not size)
         writer.write(conn.data_to_send())
         await writer.drain()
         body = b''
-        while data := await asyncio.wait_for(reader.read(65535), 3):
+        remaining = size
+        while data := await asyncio.wait_for(reader.read(65535), 5):
             for event in conn.receive_data(data):
                 if isinstance(event, ResponseReceived):
                     assert dict(event.headers)[':status'] == '200'
@@ -64,6 +72,9 @@ async def grpc_path(https, tls, path):
                     conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
                 elif isinstance(event, StreamEnded):
                     return body
+            while remaining and (available := min(conn.local_flow_control_window(1), conn.max_outbound_frame_size, remaining)) > 0:
+                remaining -= available
+                conn.send_data(1, b'x' * available, end_stream=not remaining)
             writer.write(conn.data_to_send())
             await writer.drain()
         raise AssertionError('HTTP/2 backend did not reply')
@@ -72,7 +83,9 @@ async def grpc_path(https, tls, path):
         await writer.wait_closed()
 
 
-async def exercise(work, haproxy):
+async def exercise(work, haproxy, nginx_bin):
+    strict = os.environ.get("NATHAYA_TEST_STRICT") == "1"
+    expected_sessions = 4 if strict else 6
     cert, key, pem = (work / n for n in ('cert.pem', 'key.pem', 'tls.pem'))
     subprocess.run(['openssl', 'req', '-x509', '-nodes', '-newkey', 'rsa:2048', '-days', '1',
                     '-subj', '/CN=' + DOMAIN, '-addext', f'subjectAltName=DNS:{DOMAIN}',
@@ -113,9 +126,9 @@ async def exercise(work, haproxy):
     proxy_backend = web.Application()
     for path in paths:
         proxy_backend.router.add_get(path, fake_nginx)
-    nginx = web.AppRunner(proxy_backend)
-    await nginx.setup()
-    await web.TCPSite(nginx, '127.0.0.1', 0).start()
+    xray_fixture = web.AppRunner(proxy_backend)
+    await xray_fixture.setup()
+    await web.TCPSite(xray_fixture, '127.0.0.1', 0).start()
     grpc_backend = await asyncio.start_server(h2_fixture, '127.0.0.1', 0)
     grpc_port = grpc_backend.sockets[0].getsockname()[1]
     with socket.socket() as ws_port, socket.socket() as tls_port, socket.socket() as web_port:
@@ -123,10 +136,20 @@ async def exercise(work, haproxy):
             sock.bind(('127.0.0.1', 0))
         http, https, extra_http = [sock.getsockname()[1] for sock in (ws_port, tls_port, web_port)]
     template = (REPO / 'deployment/nathaya-haproxy.cfg.in').read_text()
+    renderer_spec = importlib.util.spec_from_file_location('render_stack', REPO / 'deployment/render-stack.py')
+    renderer = importlib.util.module_from_spec(renderer_spec)
+    renderer_spec.loader.exec_module(renderer)
+    routes = [(kind, path, grpc, xray_fixture.addresses[0][1], grpc_port)
+              for kind, path, grpc, _, _ in renderer.ROUTES]
+    renderer.render_nginx(work, socket_dir=str(work), ssh_port=gateway_port, routes=routes)
     cfg = (template.replace('    user haproxy\n    group haproxy\n', '')
            .replace('mode 600 user haproxy group haproxy', 'mode 600')
            .replace('/run/nathaya-haproxy/', str(work) + '/')
            .replace('/run/nathaya-ws/', str(work) + '/')
+           .replace('/run/nathaya-nginx/', str(work) + '/')
+           .replace('@SILENT_REJECT@', 'tcp-request content reject if WAIT_END' if strict
+                    else 'tcp-request content reject if WAIT_END { req.len gt 0 }')
+           .replace('@SILENT_BACKEND@', '# strict' if strict else 'default_backend nathaya_ssh_raw')
            .replace('@CONNECT_FRONTEND@', '# CONNECT disabled in this fixture')
            .replace('@SSH_SNI_ROUTE@', '')
            .replace('[::]:80 v4v6', f'127.0.0.1:{http}')
@@ -134,14 +157,19 @@ async def exercise(work, haproxy):
            .replace('[::]:8080 v4v6', f'127.0.0.1:{extra_http}')
            .replace('dst_port 8080', f'dst_port {extra_http}')
            .replace('dst_port 443', f'dst_port {https}')
-           .replace('127.0.0.1:1010', f'127.0.0.1:{nginx.addresses[0][1]}')
-           .replace('127.0.0.1:1013', f'127.0.0.1:{grpc_port}')
-           .replace('127.0.0.1:18080', f'127.0.0.1:{gateway_port}')
            .replace('@DOMAIN@', DOMAIN).replace('@TOKEN@', TOKEN).replace('@CERT@', str(pem)))
     config = work / 'haproxy.cfg'
     config.write_text(cfg)
-    process = None
+    process = nginx_process = None
     try:
+        subprocess.run([nginx_bin, '-t', '-p', str(work) + '/', '-c', str(work / 'nginx.conf')], check=True)
+        nginx_process = subprocess.Popen([nginx_bin, '-p', str(work) + '/', '-c', str(work / 'nginx.conf'), '-g', 'daemon off;'])
+        for _ in range(50):
+            if (work / 'ws.sock').is_socket() and (work / 'grpc.sock').is_socket():
+                break
+            await asyncio.sleep(0.1)
+        else:
+            raise AssertionError('Nginx sockets missing')
         subprocess.run([haproxy, '-c', '-f', str(config)], check=True)
         process = subprocess.Popen([haproxy, '-db', '-f', str(config)])
         for _ in range(50):
@@ -176,9 +204,17 @@ async def exercise(work, haproxy):
                 writer.close()
                 await writer.wait_closed()
 
-        await ssh_exchange(http)  # Silent SSH, waits for server banner.
+        if strict:
+            reader, writer = await asyncio.open_connection('127.0.0.1', http)
+            try:
+                assert await asyncio.wait_for(reader.read(1), 7) == b''
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        else:
+            await ssh_exchange(http)
+            await ssh_exchange(https, DOMAIN)
         await ssh_exchange(http, client_first=True)
-        await ssh_exchange(https, DOMAIN)
         await ssh_exchange(https, DOMAIN, client_first=True)
         # Both HTTPS clients use the same domain as SSH. An idle HTTP/1.1
         # client with ALPN should still reach the web even after inspection ends.
@@ -239,8 +275,9 @@ async def exercise(work, haproxy):
                     await ws.send_bytes(b'fixture SSH bytes')
                     assert await ws.receive_bytes(timeout=3) == b'fixture SSH bytes'
             expected = f'NATHAYA1 {TOKEN} 127.0.0.1\n'.encode()
-            assert captures == [expected] * 6, captures
+            assert captures == [expected] * expected_sessions, captures
             rejected = [(f'ws://127.0.0.1:{http}/wrong', headers, 404),
+                        (f'ws://127.0.0.1:{http}/?x=y', headers, 404),
                         (f'ws://127.0.0.1:{http}/ssh', headers, 404),  # Obsolete SSH path.
                         (f'ws://127.0.0.1:{extra_http}/', headers, 404),
                         (f'wss://127.0.0.1:{https}/', {'Host': 'other.example.test'}, 400),
@@ -255,10 +292,11 @@ async def exercise(work, haproxy):
                 else:
                     await ws.close()
                     raise AssertionError('Invalid WebSocket request accepted')
-            assert captures == [expected] * 6
+            assert captures == [expected] * expected_sessions
         for name in ('vless-grpc', 'vmess-grpc', 'trojan-grpc', 'ss-grpc'):
             path = '/' + name + '/Tun'
-            assert await grpc_path(https, tls, path) == path.encode()
+            size = 1024 * 1024 + 32 if name == 'vless-grpc' else 0
+            assert await grpc_path(https, tls, path, size) == f'{path}:{size}'.encode()
     finally:
         if process is not None:
             process.terminate()
@@ -271,7 +309,14 @@ async def exercise(work, haproxy):
         await raw.wait_closed()
         grpc_backend.close()
         await grpc_backend.wait_closed()
-        await nginx.cleanup()
+        if nginx_process is not None:
+            nginx_process.terminate()
+            try:
+                nginx_process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                nginx_process.kill()
+                nginx_process.wait()
+        await xray_fixture.cleanup()
         await runner.cleanup()
         upstream.close()
         await upstream.wait_closed()
@@ -281,6 +326,9 @@ if __name__ == '__main__':
     haproxy = shutil.which('haproxy') or '/usr/sbin/haproxy'
     if not os.access(haproxy, os.X_OK):
         raise SystemExit('HAProxy diperlukan untuk uji integrasi lokal.')
+    nginx = shutil.which('nginx') or '/usr/sbin/nginx'
+    if not os.access(nginx, os.X_OK):
+        raise SystemExit('Nginx diperlukan untuk uji integrasi lokal.')
     with tempfile.TemporaryDirectory() as directory:
-        asyncio.run(exercise(Path(directory), haproxy))
+        asyncio.run(asyncio.wait_for(exercise(Path(directory), haproxy, nginx), 75))
     print('OK: banner raw/TLS, bytes fixture, WS/WSS, HTTP lambat, dan routing Xray (bukan autentikasi SSH).')

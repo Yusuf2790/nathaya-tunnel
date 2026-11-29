@@ -29,6 +29,7 @@ STATE = Path('/var/lib/nathaya-ssh')
 RUNTIME = Path('/run/nathaya-ssh')
 PORT_FILE = Path('/etc/nathaya-tunnel/ssh-ports.conf')
 DROPBEAR = '/usr/sbin/dropbear'
+BANNER_PATH = Path('/etc/issue.net')
 KEY_TOOL = '/usr/bin/dropbearkey'
 BWRAP = '/usr/bin/bwrap'
 ALPHABET = string.ascii_lowercase + string.digits
@@ -296,13 +297,18 @@ def jailed_command(snapshot, probe=False):
                 '--ro-bind', str(STATE / 'dropbear_ed25519_host_key'), '/hostkey'))
     if Path('/etc/resolv.conf').is_file():
         cmd.extend(('--ro-bind', '/etc/resolv.conf', '/resolv.conf'))
+    banner_args = []
     if not probe:
         cmd.extend(('--ro-bind', str(snapshot / 'log.sock'), '/dev/log'))
+        # Do not expose another host file if issue.net is a symlink.
+        if not BANNER_PATH.is_symlink() and BANNER_PATH.is_file():
+            cmd.extend(('--ro-bind', str(BANNER_PATH), '/banner'))
+            banner_args = ['-b', '/banner']
     cmd.extend(('--remount-ro', '/', '--', DROPBEAR))
     if probe:
         return cmd + ['-V']
     # Packaged Dropbear rejects -E in inetd mode; use a dedicated syslog socket.
-    return cmd + ['-i', '-w', '-k', '-T', '4', '-r', '/hostkey', '-c', '/nonexistent']
+    return cmd + ['-i', '-w', '-k', '-T', '4', '-r', '/hostkey', '-c', '/nonexistent'] + banner_args
 
 
 def write_snapshot(snapshot, users):

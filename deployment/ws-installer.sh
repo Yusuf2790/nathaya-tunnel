@@ -4,7 +4,14 @@
 select_ws_units() {
     local unit file link key mode
     local -a units=("$ws_service" "$proxy_service")
-    connect_enabled=0; connect_legacy=0
+    connect_enabled=0; connect_legacy=0; ssh_silent_compat=0
+    if exists "$ssh_silent_compat_file"; then
+        check_parent_dirs "$ssh_silent_compat_file"
+        [[ -f "$ssh_silent_compat_file" && ! -L "$ssh_silent_compat_file" ]] && owned "$ssh_silent_compat_file" || conflict "$ssh_silent_compat_file"
+        [[ $(stat -c '%a' "$ssh_silent_compat_file") == 600 && $(cat -- "$ssh_silent_compat_file") == enabled ]] ||
+            die "Gunakan file root 0600 berisi enabled di $ssh_silent_compat_file, atau hapus untuk mode ketat."
+        ssh_silent_compat=1
+    fi
     if exists "$connect_key"; then
         check_parent_dirs "$connect_key"
         [[ -f "$connect_key" && ! -L "$connect_key" ]] && owned "$connect_key" || conflict "$connect_key"
@@ -23,7 +30,8 @@ select_ws_units() {
         if exists "$file"; then
             [[ -f "$file" && ! -L "$file" ]] && owned "$file" &&
                 { cmp -s -- "$file" "$source_dir/deployment/$unit" ||
-                    cmp -s -- "$file" "$source_dir/deployment/legacy/$unit"; } || conflict "$file"
+                    cmp -s -- "$file" "$source_dir/deployment/legacy/$unit" ||
+                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-redesign.service"; } || conflict "$file"
             if [[ "$unit" == "$connect_service" ]] && cmp -s -- "$file" "$source_dir/deployment/legacy/$unit"; then
                 connect_legacy=1
             fi
@@ -202,10 +210,16 @@ render_proxy() {
     if [[ -n "$ssh_tls_sni" ]]; then
         sni_route="use_backend nathaya_internal_tls_ssh if { req.ssl_sni -i $ssh_tls_sni }"
     fi
+    local silent_reject='tcp-request content reject if WAIT_END' silent_backend='# No silent fallback'
+    if (( ssh_silent_compat )); then
+        silent_reject='tcp-request content reject if WAIT_END { req.len gt 0 }'
+        silent_backend='default_backend nathaya_ssh_raw'
+    fi
     token=$(cat -- "$stage/ws/relay.key")
     while IFS= read -r line || [[ -n "$line" ]]; do
         line=${line//@DOMAIN@/$ws_domain}; line=${line//@CERT@/$cert}; line=${line//@TOKEN@/$token}
         line=${line//@SSH_SNI_ROUTE@/$sni_route}
+        line=${line//@SILENT_REJECT@/$silent_reject}; line=${line//@SILENT_BACKEND@/$silent_backend}
         line=${line//@CONNECT_FRONTEND@/$connect_frontend}
         printf '%s\n' "$line"
     done < "$source_dir/deployment/nathaya-haproxy.cfg.in"
@@ -213,7 +227,7 @@ render_proxy() {
 
 stage_ws_config() {
     install -d -m 0700 "$stage/ws"
-    if exists "$ws_managed/relay.key"; then
+    if (( ! rotate_relay )) && exists "$ws_managed/relay.key"; then
         install -m 0600 "$ws_managed/relay.key" "$stage/ws/relay.key"
     else
         (umask 077; openssl rand -hex 32 > "$stage/ws/relay.key") || die 'gagal membuat kunci relay'
@@ -282,12 +296,39 @@ activate_connect_unit() {
     [[ $(unit_property "$connect_service" UnitFileState) == enabled && $(unit_property "$connect_service" ActiveState) == active ]] ||
         die "$connect_service belum enabled/active"
     check_connect_socket
-    check_listener 8443 "$proxy_service" 1
 }
 
 check_connect_socket() {
     [[ -S "$connect_socket" && ! -L "$connect_socket" && $(stat -c '%a' -- "$connect_socket") == 660 ]] ||
         die "Gateway CONNECT tidak membuat socket internal yang aman: $connect_socket"
+}
+
+verify_transport_frontend() {
+    "$python_bin" -IB -c '
+import socket, ssl, sys
+host, cert = sys.argv[1:]
+request = f"GET /nathaya-health-probe HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii")
+context = ssl.create_default_context()
+context.load_verify_locations(cafile=cert)
+for port in (80, 8080, 443):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+        conn = context.wrap_socket(raw, server_hostname=host) if port == 443 else raw
+        with conn:
+            conn.sendall(request)
+            with conn.makefile("rb") as stream:
+                expected = b"404" if port == 443 else b"308"
+                assert stream.readline(256).split()[1] == expected
+# Check that public WS reaches the gateway without needing a customer account.
+for port in (80, 443):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+        conn = context.wrap_socket(raw, server_hostname=host) if port == 443 else raw
+        with conn:
+            conn.sendall((f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\n"
+                          "Upgrade: websocket\r\nSec-WebSocket-Version: 8\r\n"
+                          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").encode("ascii"))
+            with conn.makefile("rb") as stream:
+                assert stream.readline(256).split()[1] == b"400"
+' "$ws_domain" "$ws_managed/tls.pem" >> "$backup/deployment.log" 2>&1 || die 'Health check HTTP/TLS publik gagal.'
 }
 
 check_raw_gateway_socket() {

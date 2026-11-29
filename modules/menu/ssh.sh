@@ -142,6 +142,9 @@ ssh_detail_lines() {
     mapfile -t account <<< "$line"
     (( ${#account[@]} == 8 )) || return 1
     host=${DOMAIN:-${PUBLIC_IP:-—}}
+    if [[ -s /etc/nathaya-tunnel/managed-ws/domain ]]; then
+        IFS= read -r host < /etc/nathaya-tunnel/managed-ws/domain || true
+    fi
     ssh_rule
     ssh_row ISP "${ISP:-—}"
     ssh_row CITY "${CITY:-—}"
@@ -160,6 +163,15 @@ ssh_detail_lines() {
                 ssh_row Dropbear "$port/TCP"
             fi
         done
+    fi
+    if declare -F port_state >/dev/null && systemctl is-active --quiet nathaya-ws.service &&
+       systemctl is-active --quiet nathaya-nginx.service && [[ -S /run/nathaya-nginx/ws.sock ]]; then
+        if [[ $(port_state nathaya-haproxy.service TCP 80) == ON ]]; then ssh_row 'SSH WS' '80 /'; fi
+        if [[ $(port_state nathaya-haproxy.service TCP 443) == ON ]]; then ssh_row 'SSH TLS / WSS' '443 (WSS path /)'; fi
+    fi
+    if declare -F port_state >/dev/null && systemctl is-active --quiet nathaya-connect.service &&
+       [[ -S /run/nathaya-connect/proxy.sock && $(port_state nathaya-haproxy.service TCP 8443) == ON ]]; then
+        ssh_row 'HTTPS CONNECT' '8443 (auth proksi)'
     fi
     ssh_rule
     ssh_row 'Limit IP' "$(ssh_limit_label "${account[4]}")"

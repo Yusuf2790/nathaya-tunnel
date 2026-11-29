@@ -48,7 +48,34 @@ ssh_dependencies() {
     return 0
 }
 
+ssh_banner_needs_install() {
+    if ! exists "$ssh_banner_file"; then return 0; fi
+    # A fresh Debian/Ubuntu host can have the stock base-files conffile.
+    # Preserve existing banners on upgrades and anything not known to be stock.
+    if exists "$target/menu.sh" || exists "$wrapper" || exists "$unit_dir/$ssh_service"; then return 1; fi
+    [[ -f "$ssh_banner_file" && ! -L "$ssh_banner_file" ]] && owned "$ssh_banner_file" || return 1
+    [[ $(stat -c '%a' -- "$ssh_banner_file") == 644 ]] || return 1
+    if (( local_uid == 0 )); then [[ $(stat -c '%g' -- "$ssh_banner_file") == 0 ]] || return 1; fi
+    local conffiles path hash extra current
+    conffiles=$(dpkg-query -W -f='${Conffiles}\n' base-files 2>/dev/null) || return 1
+    while read -r path hash extra; do
+        [[ "$path" == /etc/issue.net && "$hash" =~ ^[a-f0-9]{32}$ && -z "$extra" ]] || continue
+        current=$(md5sum -- "$ssh_banner_file") || return 1
+        [[ "${current%% *}" == "$hash" ]]
+        return $?
+    done <<< "$conffiles"
+    return 1
+}
+
 stage_ssh_outputs() {
+    if ssh_banner_needs_install; then
+        check_parent_dirs "$ssh_banner_file"
+        local -a banner_owner=()
+        if (( local_uid == 0 )); then banner_owner=(-o 0 -g 0); fi
+        install -m 0644 "${banner_owner[@]}" -- "$source_dir/deployment/ssh-banner.html" "$stage/issue.net" ||
+            die 'gagal menyiapkan banner SSH'
+        inputs+=("$stage/issue.net"); outputs+=("$ssh_banner_file")
+    fi
     if (( fresh_ports )); then
         printf '109 143\n' > "$stage/ssh-ports.conf"
         inputs+=("$stage/ssh-ports.conf"); outputs+=("$ssh_ports_file")

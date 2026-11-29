@@ -34,6 +34,38 @@ class BackendTest(unittest.TestCase):
             self.assertRegex(kwargs['input'], r'^[a-z0-9]+\n$')
         return backend.subprocess.CompletedProcess(args, 0, stdout='$6$fixture$verifier\n')
 
+    def test_dropbear_banner_is_only_a_read_only_worker_mount(self):
+        snapshot = Path(self.temp.name) / 'snapshot'
+        banner = Path(self.temp.name) / 'issue.net'
+        with patch.object(backend, 'BANNER_PATH', banner):
+            before = backend.jailed_command(snapshot)
+            probe = backend.jailed_command(snapshot, probe=True)
+            banner.write_text('<b>Nathaya Tunnel ☆</b>\n', encoding='utf-8')
+            command = backend.jailed_command(snapshot)
+            i = command.index('/banner')
+            self.assertEqual(command[i - 2:i + 1], ['--ro-bind', str(banner), '/banner'])
+            self.assertLess(i, command.index('--remount-ro'))
+            self.assertEqual(command[-2:], ['-b', '/banner'])
+            self.assertEqual(command[:i - 2] + command[i + 1:-2], before)
+            self.assertEqual(backend.jailed_command(snapshot, probe=True), probe)
+            self.assertEqual(probe[-1], '-V')
+            self.assertNotIn('-b', before)
+            self.assertNotIn('/banner', before)
+            self.assertNotIn('/banner', probe)
+            banner.unlink()
+            self.assertEqual(backend.jailed_command(snapshot), before)
+
+    def test_dropbear_banner_does_not_follow_symlinks(self):
+        snapshot = Path(self.temp.name) / 'snapshot'
+        banner = Path(self.temp.name) / 'issue.net'
+        unrelated = Path(self.temp.name) / 'unrelated'
+        unrelated.write_text('fixture')
+        banner.symlink_to(unrelated)
+        with patch.object(backend, 'BANNER_PATH', banner):
+            command = backend.jailed_command(snapshot)
+        self.assertNotIn('-b', command)
+        self.assertNotIn(str(unrelated), command)
+
     def test_trial_lock_and_reinitialize(self):
         a = backend.create('trial', '', '', 0, 2)
         b = backend.create('trial', '', '', 3, 1)

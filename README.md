@@ -121,6 +121,8 @@ Instalasi baru tanpa konfigurasi port menyimpan `109 143` di
 instalasi lama tanpa file itu tetap memakai 109. HTTP biasa di port 80 untuk
 host yang valid diarahkan ke HTTPS; host asing dan endpoint WS yang salah ditolak.
 
+Panduan pembaruan, rollback, dan matriks uji: [Gerbang rilis SSH transport](deployment/SSH-TRANSPORT-VALIDATION.md).
+
 ### NetMod tanpa proksi atau payload
 
 | Profil | Host dan port | Proksi | Payload | Keamanan |
@@ -129,22 +131,22 @@ host yang valid diarahkan ke HTTPS; host asing dan endpoint WS yang salah ditola
 | SSH melalui TLS | Domain VPS, TCP 443 | `none` | kosong | SSL/TLS; verifikasi sertifikat aktif |
 
 Kedua profil memakai username/password akun Dropbear Nathaya. Tidak perlu
-WebSocket, header HTTP, atau HTTPS CONNECT untuk profil ini. Di TCP 80, HAProxy
-mengenali awalan SSH maupun HTTP. Klien SSH yang menunggu banner dilayani
-setelah paling lama jendela inspeksi **5 detik**. HTTP yang sudah mengirim
-metode dalam jendela itu tetap dirutekan sebagai HTTP, meski header menyusul
-lebih lambat. HTTP yang diam selama seluruh jendela tidak bisa dibedakan dari
-SSH server-first dan dapat menerima banner SSH. Gunakan 109/143 jika klien
-SSH tidak bisa menunggu; gunakan HTTPS untuk klien web yang lambat memulai.
+WebSocket, header HTTP, atau HTTPS CONNECT untuk profil ini. Pada mode default
+(ketat), SSH di port 80 dan TLS 443 dengan domain bersama hanya dirutekan
+jika klien mengirim identifikasi SSH sebelum tenggat inspeksi 5 detik. Klien server-first harus memakai direct
+109/143, SNI SSH khusus (TLS 443), atau mengaktifkan mode kompatibilitas di bawah.
+HTTP yang sudah mengirim metode di dalam jendela inspeksi tetap dirutekan
+sebagai HTTP meskipun header lengkap menyusul lebih lambat. HTTP/2 dan
+HTTP/1.1 dengan ALPN pada 443 diperlakukan sebagai web; klien SSH TLS
+jangan beriklan sebagai HTTP melalui ALPN.
 
-**TCP 443 memakai domain utama dan sertifikat yang sama.** Di NetMod, isi
-domain VPS sebagai Host dan sebagai SNI jika ada kolom SNI. Klien harus memakai
-TLS ke port 443. HAProxy meneruskan HTTP/2 berdasarkan ALPN dan memeriksa
-data awal setelah terminasi TLS untuk membedakan SSH dari HTTP/1.1. Klien
-SSH tanpa ALPN HTTP yang menunggu banner bisa menunggu hingga **5 detik**.
-HTTPS tanpa ALPN yang diam selama seluruh jendela juga bisa menerima banner
-SSH. HTTPS yang menegosiasikan HTTP/1.1 tetap diarahkan ke web jika belum
-mengirim data pada akhir jendela.
+Untuk mempertahankan perilaku server-first sebelumnya di port bersama,
+buat file milik root mode `0600` berisi `enabled` pada
+`/etc/nathaya-tunnel/ssh-silent-compat.conf`, lalu jalankan installer
+pembaruan. Setelah 5 detik, hanya koneksi tanpa satu byte pun yang diarahkan
+ke SSH. HTTP tanpa ALPN yang masih diam akan diperlakukan sama; ini sebabnya
+fallback bukan default. Hapus file dan jalankan pembaruan untuk kembali ke
+mode ketat. Raw SSH setelah HTTP `101` bukan RFC 6455 dan tidak didukung.
 
 Hostname tambahan di `/etc/nathaya-tunnel/ssh-tls-sni.conf` tetap opsional
 untuk profil lama dan merutekan SSH sejak awal melalui SNI. Jika dipakai,
@@ -180,7 +182,7 @@ OpenVPN memakai paket distro melalui APT. OpenVPN memerlukan `/dev/net/tun`.
 | TCP 109/143 | Publik / Dropbear | SSH langsung; instal ulang mempertahankan port admin Nathaya |
 | TCP 1194, UDP 2200 | Publik / OpenVPN | Listener terpisah dengan autentikasi sertifikat |
 | TCP 8443 | Publik bila diaktifkan | HTTPS CONNECT terautentikasi dengan tujuan tetap |
-| TCP 1010/1013 | Loopback / Nginx | Backend Xray WS / gRPC h2c |
+| Socket Unix `ws.sock` / `grpc.sock` | Privat `/run/nathaya-nginx/` | Nginx memisahkan rute SSH WS dan Xray WS/gRPC h2c; TCP 1010/1013 tidak lagi dipakai |
 | TCP 10001–10008 | Loopback / Xray | Inbound sesuai tabel rute di bawah |
 | TCP 18080/18091 | Loopback | Gateway dan relay SSH |
 | TCP 7100/7200/7300 | Loopback bila dipasang | BadVPN `udpgw` |
@@ -406,6 +408,39 @@ Di VPS uji, hubungkan NetMod dengan akun Nathaya lewat **109**, **WS 80**, dan
    Hentikan layanan di VPS uji dan pastikan menu menampilkan error, bukan
    “Tidak ada user SSH yang online”.
 
+### Banner autentikasi Dropbear
+
+Installer memasang template UTF-8 `deployment/ssh-banner.html` ke
+`/etc/issue.net` jika belum ada. Pada instalasi baru, conffile bawaan distro
+hanya diganti jika checksum-nya masih cocok dengan metadata `base-files`.
+File lama yang diganti masuk backup installer. Update dan instal ulang
+mempertahankan banner yang sudah ada, termasuk izin dan isinya. File baru
+berpemilik root:root dan berizin `0644`.
+
+Untuk mengganti isi: `sudo nano /etc/issue.net`. Gunakan file biasa, bukan
+symlink. Worker Dropbear memasangnya read-only per koneksi; perubahan berlaku
+untuk koneksi baru tanpa restart. Jangan masukkan rahasia: banner dikirim
+sebelum autentikasi. Klien yang tidak mendukung HTML mungkin menampilkan tag
+sebagai teks, atau tidak menampilkan banner sama sekali.
+
+**Update VPS lama tanpa installer penuh:** cocokkan revisi backend terpasang
+dengan checkout, backup `/opt/nathaya/modules/ssh/backend.py` (serta
+`/etc/issue.net` jika ada), lalu terapkan hanya perubahan banner pada backend.
+Validasi sintaks Python sebelum mengganti file aktif. Jika `/etc/issue.net`
+belum ada, pasang template dengan
+`install -o root -g root -m 0644 deployment/ssh-banner.html /etc/issue.net`
+(sebagai root). Setelah perubahan kode, jalankan
+`sudo systemctl restart nathaya-dropbear.service` sekali dalam jendela
+pemeliharaan: tunnel pelanggan yang sedang aktif dapat putus. Cek
+`systemctl is-active nathaya-dropbear.service` dan coba login baru. Jika gagal,
+pulihkan backend dari backup dan restart unit yang sama. Jangan restart SSH
+admin. Pengeditan isi banner berikutnya tidak perlu restart.
+
+Pada VPS uji, coba klien SSH biasa untuk memeriksa pesan autentikasi, lalu
+NetMod, HTTP Custom, atau HTTP Injector untuk memeriksa render HTML. Uji juga
+file banner tidak ada dan probe `-V`. Fixture backend mencakup argumen dan
+urutan mount, bukan mount Bubblewrap yang benar-benar dijalankan.
+
 ### Backup / pemulihan SSH
 
 Direktori `/var/lib/nathaya-ssh` (root, `0700`) berisi `accounts.sqlite3`,
@@ -433,7 +468,7 @@ bash deployment/tests/ssh-menu-smoke.sh
 bash deployment/tests/domain-tls-test.sh  # fixture OpenSSL, tanpa systemd
 python3 -B deployment/tests/stack-render-test.py
 python3 -B deployment/tests/connect-gateway-test.py
-python3 -B deployment/tests/ws-proxy-test.py  # haproxy, openssl, aiohttp, h2; port lokal sementara
+python3 -B deployment/tests/ws-proxy-test.py  # haproxy, nginx, openssl, aiohttp, h2; port lokal sementara
 python3 -B deployment/tests/ssh-menu-pty-test.py  # memerlukan PTY
 python3 -B deployment/tests/ssh-backend-test.py  # memerlukan cryptography
 ```

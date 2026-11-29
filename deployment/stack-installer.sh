@@ -32,7 +32,8 @@ select_stack() {
         check_parent_dirs "$file"; check_parent_dirs "$link"
         if exists "$file"; then
             [[ -f "$file" && ! -L "$file" ]] && owned "$file" &&
-                cmp -s -- "$file" "$source_dir/deployment/$unit" || conflict "$file"
+                { cmp -s -- "$file" "$source_dir/deployment/$unit" ||
+                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-redesign.service"; } || conflict "$file"
         fi
         if exists "$link"; then
             [[ -L "$link" && -f "$file" ]] && owned "$link" &&
@@ -65,8 +66,7 @@ select_stack() {
 check_stack_ports() {
     local port required="${1:-0}"
     for port in {10001..10008}; do check_listener "$port" nathaya-xray.service "$required"; done
-    check_listener 1010 nathaya-nginx.service "$required"
-    check_listener 1013 nathaya-nginx.service "$required"
+    if (( required )); then check_nginx_sockets; fi
     check_listener 1194 nathaya-openvpn-tcp.service "$required"
     check_listener 2200 nathaya-openvpn-udp.service "$required" udp
     if (( badvpn_enabled )); then
@@ -129,7 +129,8 @@ validate_stack() {
         printf 'Konfigurasi Xray ditolak oleh binari yang disediakan.\n' >&2
         return 1
     fi
-    /usr/sbin/nginx -t -p "$d/" -c "$d/nginx.conf" || return 1
+    sed "s|/run/nathaya-nginx/|$d/|g" "$d/nginx.conf" > "$d/nginx-test.conf" || return 1
+    /usr/sbin/nginx -t -p "$d/" -c "$d/nginx-test.conf" || return 1
     for proto in tcp udp; do
         # Resolve paths to staged credentials, then parse the config without starting a listener.
         "$python_bin" -IB -c 'import sys; from pathlib import Path
@@ -151,6 +152,23 @@ print(Path(src).read_text().replace(live + "/", stage + "/"), end="")' "$d/openv
             '/run/nathaya-stack-validator --help || true' 2>&1) || return 1
         [[ "$help" == *--listen-addr* ]] || return 1
     fi
+}
+
+check_nginx_sockets() {
+    local sock group
+    group=$(getent group haproxy | cut -d: -f3) || die 'grup haproxy tidak tersedia'
+    [[ -n "$group" && -d "$nginx_runtime" && $(stat -c '%a:%g' "$nginx_runtime") == "750:$group" ]] ||
+        die 'Direktori socket Nginx tidak terlindungi.'
+    for sock in ws.sock grpc.sock; do
+        [[ -S "$nginx_runtime/$sock" && ! -L "$nginx_runtime/$sock" ]] || die "Socket Nginx tidak aktif: $sock"
+    done
+    runuser -u haproxy -- "$python_bin" -IB -c '
+import socket, sys
+for path in sys.argv[1:]:
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(2)
+        client.connect(path)
+' "$nginx_runtime/ws.sock" "$nginx_runtime/grpc.sock" || die 'Worker HAProxy tidak dapat membuka socket Nginx.'
 }
 
 stage_stack() {

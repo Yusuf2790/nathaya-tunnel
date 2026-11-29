@@ -55,12 +55,34 @@ def render_xray(directory):
                'outboundTag': 'deny'}]}}, indent=2) + '\n')
 
 
-def render_nginx(directory):
+def render_nginx(directory, socket_dir='/run/nathaya-nginx', ssh_port=18080, routes=ROUTES):
     temp = ''.join(f'    {kind}_temp_path tmp-{kind};\n' for kind in ('client_body', 'proxy', 'fastcgi', 'uwsgi', 'scgi'))
-    ws = ''.join(f'        location = {path} {{ proxy_pass http://127.0.0.1:{port}; }}\n'
-                 for _, path, _, port, _ in ROUTES)
-    grpc = ''.join(f'        location ^~ /{name}/ {{ grpc_pass grpc://127.0.0.1:{port}; }}\n'
-                   for _, _, name, _, port in ROUTES)
+    # Each location explicitly supplies headers; a single proxy_set_header in a child
+    # otherwise disables inheritance of every parent's proxy_set_header directive.
+    def ws_location(path, port, is_ssh=False):
+        match = '$request_uri != "/"' if is_ssh else f'$request_uri !~ "^{path}([?]|$)"'
+        meta = '' if is_ssh else ('            proxy_set_header X-Nathaya-Relay-Auth "";\n'
+                                  '            proxy_set_header X-Nathaya-Source-IP "";\n')
+        return f'''        location = {path} {{
+            if ({match}) {{ return 404; }}
+            proxy_http_version 1.1;
+            proxy_set_header Host $http_host;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection "upgrade";
+            proxy_buffering off;
+{meta}            proxy_pass http://127.0.0.1:{port};
+        }}
+'''
+
+    ws = ws_location('/', ssh_port, True) + ''.join(ws_location(path, port) for _, path, _, port, _ in routes)
+    grpc = ''.join(f'''        location ^~ /{name}/ {{
+            if ($request_uri !~ "^/{name}/") {{ return 404; }}
+            grpc_set_header Host $http_host;
+            grpc_set_header X-Nathaya-Relay-Auth "";
+            grpc_set_header X-Nathaya-Source-IP "";
+            grpc_pass grpc://127.0.0.1:{port};
+        }}
+''' for _, _, name, _, port in routes)
     write(directory / 'nginx.conf', f'''worker_processes 1;
 error_log stderr warn;
 pid nginx.pid;
@@ -68,15 +90,14 @@ events {{ worker_connections 512; }}
 http {{
     access_log off;
 {temp}    server {{
-        listen 127.0.0.1:1010;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_read_timeout 1h;
+        listen unix:{socket_dir}/ws.sock;
+        proxy_read_timeout 15m;
+        proxy_send_timeout 15m;
 {ws}        location / {{ return 404; }}
     }}
     server {{
-        listen 127.0.0.1:1013 http2;
+        listen unix:{socket_dir}/grpc.sock http2;
+        client_max_body_size 0;
         grpc_read_timeout 1h;
         grpc_send_timeout 1h;
 {grpc}        location / {{ return 404; }}

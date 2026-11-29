@@ -61,6 +61,8 @@ run_installer() (
         chmod 0644 "$stage/stack/nginx.conf"
     }
     verify_relay() { :; }
+    verify_transport_frontend() { :; }
+    check_nginx_sockets() { :; }
     check_raw_gateway_socket() { :; }
     check_connect_socket() { :; }
     issue_ws_certificate() { :; }
@@ -76,6 +78,10 @@ run_installer() (
     }
     uname() { printf 'x86_64\n'; }
     dpkg() { printf 'amd64\n'; }
+    dpkg-query() {
+        [[ -f "$root/state/banner-stock-md5" ]] || return 1
+        printf ' /etc/issue.net %s\n' "$(cat "$root/state/banner-stock-md5")"
+    }
     missing_dependencies() {
         packages=()
         if [[ -e "$root/state/want-package" && ! -e "$root/state/package-installed" ]]; then packages+=(curl); fi
@@ -167,6 +173,13 @@ run_installer "$host" > "$work/install"
 [[ -x "$host/usr/local/bin/menu" && ! -e "$host/etc/profile.d/nathaya-login.sh" &&
    -L "$host/etc/systemd/system/timers.target.wants/nathaya-traffic.timer" &&
    $(cat "$host/state/nathaya-traffic.timer") == active ]] || fail 'instalasi fresh'
+cmp -s "$repo/deployment/ssh-banner.html" "$host/etc/issue.net" || fail 'banner fresh tidak terpasang'
+[[ $(stat -c '%a' "$host/etc/issue.net") == 644 ]] || fail 'mode banner fresh bukan 0644'
+if (( EUID == 0 )); then
+    [[ $(stat -c '%u:%g' "$host/etc/issue.net") == 0:0 ]] || fail 'pemilik banner fresh bukan root:root'
+fi
+printf 'Banner khusus admin\n' > "$host/etc/issue.net"
+chmod 0600 "$host/etc/issue.net"
 [[ $(cat "$host/etc/nathaya-tunnel/ssh-ports.conf") == "109 143" ]] || fail 'port SSH fresh bukan 109/143'
 for unit in nathaya-dropbear.service nathaya-ws.service nathaya-haproxy.service \
     nathaya-nginx.service nathaya-xray.service nathaya-openvpn-tcp.service nathaya-openvpn-udp.service; do
@@ -179,6 +192,8 @@ persist=(etc/nathaya-tunnel/config.conf etc/nathaya-tunnel/traffic-interface var
 for f in "${persist[@]}"; do printf 'fixture %s\n' "$f" > "$host/$f"; done
 apt_before=$(cat "$host/state/apt")
 run_installer "$host" --enable-login-menu > "$work/reinstall"
+[[ $(cat "$host/etc/issue.net") == "Banner khusus admin" && $(stat -c '%a' "$host/etc/issue.net") == 600 ]] ||
+    fail 'instal ulang mengubah isi atau izin banner admin'
 [[ ! -e "$host/etc/profile.d/nathaya-login.sh" && $(cat "$host/state/apt") == "$apt_before" ]] || fail 'instal ulang mengubah pilihan login atau mengulang APT'
 for f in "${persist[@]}"; do [[ $(cat "$host/$f") == "fixture $f" ]] || fail "data berubah: $f"; done
 
@@ -205,7 +220,7 @@ host=$(fixture ws-preflight)
 touch "$host/state/want-package" "$host/state/conflict-80"
 expect_failure "$host" 'Benturan TCP 80'
 rm "$host/state/conflict-80"
-for port in 8080 1010 10005 1194 2200; do
+for port in 8080 10005 1194 2200; do
     touch "$host/state/conflict-$port"
     expect_failure "$host" "Benturan TCP $port"
     rm "$host/state/conflict-$port"
@@ -231,7 +246,29 @@ touch "$host/state/fail-start" "$host/state/want-package"
 expect_failure "$host" 'Rollback deployment selesai' --enable-login-menu
 [[ ! -e "$host/usr/local/bin/menu" && ! -e "$host/etc/profile.d/nathaya-login.sh" && ! -e "$host/opt/nathaya" &&
    ! -e "$host/etc/systemd/system/nathaya-traffic.timer" && ! -e "$host/etc/systemd/system/timers.target.wants" &&
-   -e "$host/state/package-installed" ]] || fail 'rollback fresh menghapus paket atau menyisakan deployment'
+   ! -e "$host/etc/issue.net" && -e "$host/state/package-installed" ]] || fail 'rollback fresh menghapus paket atau menyisakan deployment'
+
+host=$(fixture banner-stock)
+printf 'Stock distro banner fixture\n' > "$host/etc/issue.net"
+chmod 0644 "$host/etc/issue.net"
+stock=$(md5sum -- "$host/etc/issue.net")
+printf '%s\n' "${stock%% *}" > "$host/state/banner-stock-md5"
+touch "$host/state/fail-start"
+expect_failure "$host" 'Rollback deployment selesai'
+[[ $(cat "$host/etc/issue.net") == 'Stock distro banner fixture' ]] || fail 'rollback tidak memulihkan banner distro'
+grep -Fq "$host/etc/issue.net" "$host"/var/backups/nathaya-install.*/original-files || fail 'banner distro tidak dibackup'
+run_installer "$host" > "$work/banner-stock.out"
+cmp -s "$repo/deployment/ssh-banner.html" "$host/etc/issue.net" || fail 'banner distro fresh tidak diganti'
+# On upgrade even a stock file is an existing admin choice.
+printf 'Stock distro banner fixture\n' > "$host/etc/issue.net"
+run_installer "$host" > "$work/banner-upgrade.out"
+[[ $(cat "$host/etc/issue.net") == 'Stock distro banner fixture' ]] || fail 'upgrade menimpa banner yang sudah ada'
+
+host=$(fixture banner-custom-fresh)
+printf 'Banner admin pada host baru\n' > "$host/etc/issue.net"
+printf '%032d\n' 0 > "$host/state/banner-stock-md5"
+run_installer "$host" > "$work/banner-custom-fresh.out"
+[[ $(cat "$host/etc/issue.net") == 'Banner admin pada host baru' ]] || fail 'fresh install menimpa banner custom'
 
 host=$(fixture explicit-ports)
 mkdir -p "$host/etc/nathaya-tunnel"

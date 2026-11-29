@@ -25,12 +25,15 @@ BANNER = b'SSH-2.0-NathayaFixture\r\n'
 
 async def exercise(work, haproxy):
     observed = []
+    send_identification = True
 
     async def upstream(reader, writer):
         try:
             observed.append(await reader.readline())
-            writer.write(b'OK\n' + BANNER)
+            writer.write(b'OK\n' + (BANNER if send_identification else b''))
             await writer.drain()
+            if not send_identification:
+                return
             if data := await reader.read(1024):
                 writer.write(data)
                 await writer.drain()
@@ -138,6 +141,15 @@ async def exercise(work, haproxy):
                     writer.close()
                     await writer.wait_closed()
             assert observed == [b'NATHAYA1 ' + RELAY + b' 127.0.0.1\n'], observed
+            send_identification = False
+            reader, writer = await dial()
+            try:
+                writer.write(b'CONNECT ' + AUTHORITY + b' HTTP/1.1\r\nHost: ' + AUTHORITY + b'\r\n' + valid + b'\r\n')
+                await writer.drain()
+                assert (await asyncio.wait_for(reader.readline(), 3)).startswith(b'HTTP/1.1 502 ')
+            finally:
+                writer.close()
+                await writer.wait_closed()
         finally:
             if process is not None:
                 process.terminate()

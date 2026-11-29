@@ -52,8 +52,12 @@ show_port_info() {
     printf '\n  INTERNAL (loopback)\n'
     port_info_row nathaya-ws.service TCP 18080 'Gateway SSH WS'
     port_info_row nathaya-dropbear.service TCP 18091 'Relay SSH'
-    port_info_row nathaya-nginx.service TCP 1010 'Nginx WS'
-    port_info_row nathaya-nginx.service TCP 1013 'Nginx gRPC'
+    printf '  Nginx WS/gRPC: socket Unix privat\n'
+    if systemctl is-active --quiet nathaya-nginx.service && [[ -S /run/nathaya-nginx/ws.sock && -S /run/nathaya-nginx/grpc.sock ]]; then
+        printf '  Nginx WS/gRPC: ON\n'
+    else
+        printf '  Nginx WS/gRPC: OFF\n'
+    fi
     for p in {10001..10008}; do port_info_row nathaya-xray.service TCP "$p" Xray; done
     for port in 7100 7200 7300; do port_info_row nathaya-badvpn.service TCP "$port" BadVPN; done
     printf '\n  Belum aktif: HTTPS 81, UDP Custom.\n'
