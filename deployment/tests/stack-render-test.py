@@ -31,6 +31,10 @@ with tempfile.TemporaryDirectory() as temp:
         assert f'listen unix:/run/nathaya-nginx/{name} proxy_protocol' in nginx
         assert f'unix@/run/nathaya-nginx/{name} send-proxy-v2' in proxy
     assert 'listen unix:/run/nathaya-nginx/h2.sock proxy_protocol http2' in nginx
+    assert 'log_format nathaya_access escape=json' in nginx
+    assert '{"status":"$status","duration_s":"$request_time"}' in nginx
+    assert 'syslog:server=unix:/run/systemd/journal/dev-log,tag=nathaya_nginx_access' in nginx
+    assert '/dev/stdout' not in nginx
     assert 'map $http_host $nathaya_host' in nginx and 'alias.example alias;' in nginx
     assert 'include /run/nathaya-nginx/relay-token.conf;' in nginx
     assert 'proxy_set_header X-Nathaya-Source-IP $proxy_protocol_addr;' in nginx

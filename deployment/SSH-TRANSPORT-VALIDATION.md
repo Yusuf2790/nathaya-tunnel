@@ -117,7 +117,20 @@ dalam review Git. Jangan tampilkan isi konfigurasi/backup yang menyimpan rahasia
    512 MB dan 1 GB. Belum ada hasil benchmark.
 
 Troubleshooting: `sudo journalctl -u nathaya-ws -u nathaya-nginx -u nathaya-haproxy --since '-15 min'`.
-HAProxy mencatat koneksi TCP, bukan request line, query, atau header. HTTP 400
+HAProxy mencatat koneksi TCP, bukan request line, query, atau header. Access
+log Nginx dikirim ke socket syslog journald di `/run/systemd/journal/dev-log`,
+tanpa `/dev/stdout` atau file log runtime yang tumbuh sendiri. Cek hasilnya di
+`sudo journalctl -u nathaya-nginx.service -t nathaya_nginx_access`. Log hanya
+memuat status dan durasi; untuk WS, log ditulis setelah koneksi berakhir.
+Verifikasi pengiriman di VM setelah restart. Syslog/journald adalah best-effort.
+
+Untuk NetMod, HTTP Custom, atau HTTP Injector gunakan profil SSH langsung,
+SSH TLS, atau WS/WSS RFC 6455 asli. Pilih WS/WSS hanya jika aplikasi membuat
+GET Upgrade, memvalidasi balasan server, dan mengirim frame biner. Metode
+`GET-RAY` dan relay byte SSH mentah setelah respons HTTP tidak didukung.
+Proxy resmi dapat digunakan hanya jika mendukung transport standar tersebut;
+Nathaya bukan forward proxy dan tidak menyediakan CONNECT.
+ HTTP 400
 sekarang ditentukan parser/kebijakan Nginx atau handshake WS. Nginx menolak
 duplikasi Host termasuk nilai identik; ini lebih ketat dari HAProxy HTTP lama.
 Saat jalur alias dipakai, uji WSS HTTP/1.1 dengan SNI/Host alias yang sesuai

@@ -136,8 +136,11 @@ class Pool:
     def __init__(self, name, limit):
         self.name, self.limit = name, limit
         self.active = set()
+        self.closing = False
 
     def enter(self):
+        if self.closing:
+            return False
         if len(self.active) >= self.limit:
             event(self.name, 'resource_limit_reached')
             return False
@@ -150,6 +153,7 @@ class Pool:
         event(self.name, 'closed')
 
     async def shutdown(self):
+        self.closing = True
         tasks = tuple(self.active)
         for task in tasks:
             task.cancel()

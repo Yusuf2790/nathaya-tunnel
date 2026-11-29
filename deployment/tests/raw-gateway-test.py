@@ -9,7 +9,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'modules/ssh'))
-from raw_gateway import raw_handler
+from raw_gateway import raw_handler, stop_raw_listener
+from transport import Pool
 
 
 TOKEN = 'b' * 64  # Synthetic credential.
@@ -91,7 +92,23 @@ async def exercise(work):
                     assert await reader.read() == b''
                     writer.close()
                     await writer.wait_closed()
-    assert sources == ['192.0.2.10', '2001:db8::10', '192.0.2.11'], 'unexpected upstream connections or source metadata'
+        # Keep both streams live while stopping the listener. Newer asyncio
+        # wait_closed() will hang if the accepted handler is not stopped first.
+        refuse = False
+        path = str(work / 'shutdown')
+        pool = Pool('fixture_raw', 1)
+        async with await asyncio.start_unix_server(raw_handler(TOKEN, os.geteuid(), port, pool=pool), path) as server:
+            reader, writer = await asyncio.open_unix_connection(path)
+            try:
+                writer.write(envelope('192.0.2.12'))
+                await writer.drain()
+                assert await reader.readline() == SERVER_ID
+                await asyncio.wait_for(stop_raw_listener(server, pool), 4)
+                assert await reader.read() == b''
+            finally:
+                writer.close()
+                await writer.wait_closed()
+    assert sources == ['192.0.2.10', '2001:db8::10', '192.0.2.11', '192.0.2.12'], 'unexpected upstream connections or source metadata'
 
 
 if __name__ == '__main__':

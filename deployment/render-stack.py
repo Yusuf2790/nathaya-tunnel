@@ -184,7 +184,8 @@ error_log stderr crit;
 pid nginx.pid;
 events {{ worker_connections 512; }}
 http {{
-    access_log off;
+    log_format nathaya_access escape=json '{{"status":"$status","duration_s":"$request_time"}}';
+    access_log syslog:server=unix:/run/systemd/journal/dev-log,tag=nathaya_nginx_access,severity=info,nohostname nathaya_access;
     ignore_invalid_headers on;
     client_header_timeout 10s;
     map $http_host $nathaya_host {{

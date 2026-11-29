@@ -2,6 +2,7 @@
 """Local HAProxy + Nginx + aiohttp integration; ephemeral ports, synthetic relay, no systemd."""
 import asyncio
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -22,6 +23,7 @@ gateway = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gateway)
 DOMAIN = 'tunnel.example.test'
 ALIAS = 'alias.example.test'
+SSH_SNI = 'ssh.example.test'
 
 
 class FixtureResolver(aiohttp.abc.AbstractResolver):
@@ -100,10 +102,10 @@ async def grpc_path(https, tls, path, size=0):
 
 async def exercise(work, haproxy, nginx_bin):
     strict = os.environ.get("NATHAYA_TEST_STRICT") == "1"
-    expected_sessions = 4 if strict else 6
+    expected_sessions = 5 if strict else 7
     cert, key, pem = (work / n for n in ('cert.pem', 'key.pem', 'tls.pem'))
     subprocess.run(['openssl', 'req', '-x509', '-nodes', '-newkey', 'rsa:2048', '-days', '1',
-                    '-subj', '/CN=' + DOMAIN, '-addext', f'subjectAltName=DNS:{DOMAIN},DNS:{ALIAS}',
+                    '-subj', '/CN=' + DOMAIN, '-addext', f'subjectAltName=DNS:{DOMAIN},DNS:{ALIAS},DNS:{SSH_SNI}',
                     '-keyout', str(key), '-out', str(cert)], check=True, capture_output=True)
     pem.write_bytes(cert.read_bytes() + key.read_bytes())
     captures = []
@@ -161,8 +163,8 @@ async def exercise(work, haproxy, nginx_bin):
     (work / 'ws/relay.key').write_text(TOKEN + '\n')
     template = subprocess.check_output([
         'bash', '-ec', 'source ./install-dashboard.sh; stage=$1; ws_domain=$2; '
-        'ws_aliases=("$3"); ssh_tls_sni=; ssh_silent_compat=$4; render_proxy "$5"',
-        'fixture', str(work), DOMAIN, ALIAS, str(int(not strict)), str(pem)
+        'ws_aliases=("$3"); ssh_tls_sni=$6; ssh_silent_compat=$4; render_proxy "$5"',
+        'fixture', str(work), DOMAIN, ALIAS, str(int(not strict)), str(pem), SSH_SNI
     ], cwd=REPO, text=True)
     renderer_spec = importlib.util.spec_from_file_location('render_stack', REPO / 'deployment/render-stack.py')
     renderer = importlib.util.module_from_spec(renderer_spec)
@@ -182,6 +184,24 @@ async def exercise(work, haproxy, nginx_bin):
            .replace('[::]:8080 v4v6', f'127.0.0.1:{extra_http}'))
     config = work / 'haproxy.cfg'
     config.write_text(cfg)
+    nginx_config = work / 'nginx.conf'
+    syslog_path = str(work / 'access.sock')
+    nginx_config.write_text(nginx_config.read_text().replace('/run/systemd/journal/dev-log', syslog_path))
+    access_socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    access_socket.bind(syslog_path)
+    access_socket.setblocking(False)
+    records = []
+    access_ready = asyncio.Event()
+
+    async def read_access():
+        while True:
+            datagram = await asyncio.get_running_loop().sock_recv(access_socket, 4096)
+            records.append(datagram)
+            if all(any(code in line for line in records)
+                   for code in (b'"status":"308"', b'"status":"400"', b'"status":"101"')):
+                access_ready.set()
+
+    access_task = asyncio.create_task(read_access())
     process = nginx_process = None
     proxy_log = work / 'haproxy.log'
     try:
@@ -240,6 +260,7 @@ async def exercise(work, haproxy, nginx_bin):
             await ssh_exchange(https, DOMAIN)
         await ssh_exchange(http, client_first=True)
         await ssh_exchange(https, DOMAIN, client_first=True)
+        await ssh_exchange(https, SSH_SNI)  # Dedicated TLS SNI works for server-first SSH.
         # Both HTTPS clients use the same domain as SSH. An idle HTTP/1.1
         # client with ALPN should still reach the web even after inspection ends.
         for alpn in ([], ['http/1.1']):
@@ -345,6 +366,17 @@ async def exercise(work, haproxy, nginx_bin):
             await request_head(f'{protocol} WSS with foreign absolute authority', https,
                                f'GET https://foreign.example.test{path} HTTP/1.1\r\nHost: {DOMAIN}\r\n' + ws_headers + '\r\n',
                                (b'400',), tls_context=probe_tls)
+        # Select HTTP by standard TLS ALPN so these probes reach Nginx,
+        # even if the TCP mux does not recognize an extension method.
+        probe_tls.set_alpn_protocols(['http/1.1'])
+        for method in ('GET-RAY', 'POST'):
+            await request_head(f'{method} is not a WebSocket handshake', https,
+                               f'{method} / HTTP/1.1\r\nHost: {DOMAIN}\r\n' + ws_headers + '\r\n',
+                               (b'400',), tls_context=probe_tls)
+        await request_head('private fields excluded from access log', http,
+                           f'GET /fixture-path-sentinel?fixture-query-sentinel HTTP/1.1\r\nHost: {DOMAIN}\r\n'
+                           'Authorization: Basic fixture-auth-sentinel\r\n'
+                           'Cookie: trial=fixture-cookie-sentinel\r\nConnection: close\r\n\r\n', (b'308',))
         assert (len(captures), len(xray_hits)) == before_rejected, 'local redirects or rejected HTTP reached an upstream'
 
         # Standard WS with case-insensitive header names/token, comma-separated
@@ -410,7 +442,24 @@ async def exercise(work, haproxy, nginx_bin):
             path = '/' + name + '/Tun'
             size = 1024 * 1024 + 32 if name == 'vless-grpc' else 0
             assert await grpc_path(https, tls, path, size) == f'{path}:{size}'.encode(), f'gRPC {path}: incorrect upstream reply'
+        await asyncio.wait_for(access_ready.wait(), 4)
+        for line in records:
+            prefix, separator, body = line.partition(b'{')
+            assert separator and b'nathaya_nginx_access:' in prefix, 'wrong Nginx log format'
+            try:
+                record = json.loads(separator + body)
+            except ValueError:
+                raise AssertionError('invalid Nginx access JSON') from None
+            assert set(record) == {'status', 'duration_s'}, 'unexpected fields in Nginx access log'
+            assert len(record['status']) == 3 and record['status'].isdigit(), 'invalid access status'
+            assert float(record['duration_s']) >= 0, 'invalid access duration'
+            assert not any(s in line for s in (b'fixture-path-sentinel', b'fixture-query-sentinel',
+                                               b'fixture-auth-sentinel', b'fixture-cookie-sentinel',
+                                               b'fixture-proxy-log-sentinel', TOKEN.encode())), 'private field in access log'
     finally:
+        access_task.cancel()
+        await asyncio.gather(access_task, return_exceptions=True)
+        access_socket.close()
         if process is not None:
             process.terminate()
             try:

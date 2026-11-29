@@ -4,6 +4,13 @@ import asyncio
 import transport as tr
 
 
+async def stop_raw_listener(server, pool):
+    # On newer asyncio, wait_closed may wait for accepted connections too.
+    server.close()
+    await pool.shutdown()
+    await server.wait_closed()
+
+
 def raw_handler(token, trusted_uid, upstream_port=18091, pool=None):
     pool = pool if pool is not None else tr.Pool('ssh_tcp_tls', 64)
 

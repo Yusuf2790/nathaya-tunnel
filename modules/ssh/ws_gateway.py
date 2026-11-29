@@ -15,7 +15,7 @@ from aiohttp import WSMsgType, web
 # -I does not include the script directory. This directory is owned by the installer.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import transport as tr
-from raw_gateway import raw_handler
+from raw_gateway import raw_handler, stop_raw_listener
 
 
 def credentials():
@@ -131,13 +131,13 @@ async def main():
         tr.event('ssh_gateway', 'startup')
         await stop.wait()
     finally:
-        if server is not None:
-            server.close()
-            await server.wait_closed()
-            path.unlink(missing_ok=True)
         for site in tuple(runner.sites):
             await site.stop()
-        await asyncio.gather(raw.shutdown(), websockets.shutdown())
+        if server is not None:
+            await asyncio.gather(stop_raw_listener(server, raw), websockets.shutdown())
+            path.unlink(missing_ok=True)
+        else:
+            await websockets.shutdown()
         await runner.cleanup()
         tr.event('ssh_gateway', 'shutdown')
 
