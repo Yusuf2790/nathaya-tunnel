@@ -122,6 +122,18 @@ host yang valid diarahkan ke HTTPS; host asing dan endpoint WS yang salah ditola
 
 Panduan pembaruan, rollback, dan matriks uji: [Gerbang rilis SSH transport](deployment/SSH-TRANSPORT-VALIDATION.md).
 
+### HTTP melalui proksi yang diizinkan
+
+Nathaya bukan forward proxy. Jika proksi resmi meneruskan HTTP/1 dalam format
+absolute-form (misalnya `GET http://DOMAIN/path HTTP/1.1`), target harus memiliki
+path eksplisit dan authority yang sama dengan Host yang diizinkan. Port
+default untuk skema HTTP/HTTPS boleh ditulis eksplisit atau dihilangkan. Target dinormalisasi menjadi path dan query sebelum
+routing. Pada port 80, HTTP biasa tetap mendapat redirect; untuk menyalurkan
+SSH gunakan WebSocket RFC 6455 atau transport SSH raw/TLS, bukan payload
+HTTP yang mengharapkan SSH mentah setelah respons. Proksi HTTP yang hanya
+mendukung penerowongan TLS lewat CONNECT tidak dapat memakai Nathaya sebagai
+endpoint proksi. Jangan gunakan Host pihak ketiga.
+
 ### NetMod tanpa proksi atau payload
 
 | Profil | Host dan port | Proksi | Payload | Keamanan |

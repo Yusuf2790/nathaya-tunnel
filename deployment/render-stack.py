@@ -67,8 +67,11 @@ def render_nginx(directory, socket_dir='/run/nathaya-nginx', ssh_port=18080, rou
             if ({match}) {{ return 404; }}
             proxy_http_version 1.1;
             proxy_set_header Host $http_host;
-            proxy_set_header Upgrade $http_upgrade;
+            if ($nathaya_ws_upgrade = "") {{ return 400; }}
+            proxy_set_header Upgrade $nathaya_ws_upgrade;
             proxy_set_header Connection "upgrade";
+            proxy_set_header Proxy-Authorization "";
+            proxy_set_header Proxy-Connection "";
             proxy_buffering off;
 {meta}            proxy_pass http://127.0.0.1:{port};
         }}
@@ -78,6 +81,8 @@ def render_nginx(directory, socket_dir='/run/nathaya-nginx', ssh_port=18080, rou
     grpc = ''.join(f'''        location ^~ /{name}/ {{
             if ($request_uri !~ "^/{name}/") {{ return 404; }}
             grpc_set_header Host $http_host;
+            grpc_set_header Proxy-Authorization "";
+            grpc_set_header Proxy-Connection "";
             grpc_set_header X-Nathaya-Relay-Auth "";
             grpc_set_header X-Nathaya-Source-IP "";
             grpc_pass grpc://127.0.0.1:{port};
@@ -89,6 +94,10 @@ pid nginx.pid;
 events {{ worker_connections 512; }}
 http {{
     access_log off;
+    map $http_upgrade $nathaya_ws_upgrade {{
+        default "";
+        ~*^websocket$ websocket;
+    }}
 {temp}    server {{
         listen unix:{socket_dir}/ws.sock;
         proxy_read_timeout 15m;

@@ -173,6 +173,7 @@ async def exercise(work, haproxy, nginx_bin):
     config = work / 'haproxy.cfg'
     config.write_text(cfg)
     process = nginx_process = None
+    proxy_log = work / 'haproxy.log'
     try:
         subprocess.run([nginx_bin, '-t', '-p', str(work) + '/', '-c', str(work / 'nginx.conf')], check=True)
         nginx_process = subprocess.Popen([nginx_bin, '-p', str(work) + '/', '-c', str(work / 'nginx.conf'), '-g', 'daemon off;'])
@@ -183,7 +184,8 @@ async def exercise(work, haproxy, nginx_bin):
         else:
             raise AssertionError('Nginx sockets missing')
         subprocess.run([haproxy, '-c', '-f', str(config)], check=True)
-        process = subprocess.Popen([haproxy, '-db', '-f', str(config)])
+        with proxy_log.open('wb') as log:
+            process = subprocess.Popen([haproxy, '-db', '-f', str(config)], stdout=log)
         for _ in range(50):
             try:
                 health, candidate = await asyncio.open_connection('127.0.0.1', http)
@@ -268,6 +270,50 @@ async def exercise(work, haproxy, nginx_bin):
         finally:
             partial_writer.close()
             await partial_writer.wait_closed()
+        async def request_head(port, payload, check_frame=False):
+            reader, writer = await asyncio.open_connection('127.0.0.1', port)
+            try:
+                writer.write(payload.encode('ascii'))
+                await writer.drain()
+                head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
+                if check_frame:
+                    assert await asyncio.wait_for(reader.readexactly(2), 3) == bytes((0x82, len(BANNER)))
+                    assert await asyncio.wait_for(reader.readexactly(len(BANNER)), 3) == BANNER
+                return head
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        # A permitted forward proxy's request format, without using any external proxy.
+        head = await request_head(http, f'GET http://{DOMAIN}/ordinary?x=1 HTTP/1.1\r\nhOsT: {DOMAIN}\r\n'
+                                  'Proxy-Connection: keep-alive\r\nConnection: close\r\n\r\n')
+        assert head.startswith(b'HTTP/1.1 308 ')
+        assert f'location: https://{DOMAIN}/ordinary?x=1\r\n'.encode() in head.lower()
+        for target_host, host_header in ((DOMAIN + ':80', DOMAIN), (DOMAIN, DOMAIN + ':80')):
+            head = await request_head(http, f'GET http://{target_host}/ HTTP/1.1\r\nHost: {host_header}\r\n\r\n')
+            assert head.startswith(b'HTTP/1.1 308 ')
+        before_rejected = len(captures)
+        for payload, allowed_status in (
+            (f'CONNECT {DOMAIN}:109 HTTP/1.1\r\nHost: {DOMAIN}:109\r\n\r\n', (b'400', b'403')),
+            (f'GET http://foreign.example.test/ HTTP/1.1\r\nHost: {DOMAIN}\r\n\r\n', (b'400',)),
+            (f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nMalformed Header: value\r\n\r\n', (b'400',)),
+            (f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nContent-Length: invalid\r\n\r\n', (b'400',)),
+            (f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n', (b'400',)),
+            (f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nHost: {DOMAIN}\r\n\r\n', (b'400',)),
+        ):
+            assert (await request_head(extra_http, payload)).split()[1] in allowed_status
+        assert len(captures) == before_rejected
+
+        # Standard WS with case-insensitive header names/token, comma-separated
+        # Connection options, and an absolute target normalized before Nginx.
+        ws_head = await request_head(http, (
+            f'GET http://{DOMAIN}/ HTTP/1.1\r\nhOsT: {DOMAIN}\r\n'
+            'uPgRaDe: WebSocket\r\nCoNnEcTiOn: keep-alive, UpGrAdE\r\n'
+            'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n'
+            'Proxy-Authorization: Basic fixture-proxy-log-sentinel\r\n\r\n'
+        ), check_frame=True)
+        assert ws_head.startswith(b'HTTP/1.1 101 ')
+        expected_sessions += 1
         tls = ssl.create_default_context(cafile=str(cert))
         # Connect using loopback fixture address; chain verification stays enabled.
         tls.check_hostname = False
@@ -344,6 +390,14 @@ async def exercise(work, haproxy, nginx_bin):
         await runner.cleanup()
         upstream.close()
         await upstream.wait_closed()
+
+    logs = proxy_log.read_text(errors='replace')
+    assert 'http frontend=nathaya_public' in logs
+    assert 'status=400' in logs
+    assert 'reason=invalid_host_count' in logs or 'state=PR--' in logs
+    assert 'fixture-proxy-log-sentinel' not in logs
+    assert TOKEN not in logs
+    assert '/ordinary?x=1' not in logs
 
 
 if __name__ == '__main__':

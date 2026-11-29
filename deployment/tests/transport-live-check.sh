@@ -45,10 +45,10 @@ if not Path('/etc/nathaya-tunnel/ssh-tls-sni.conf').exists():
 else:
     print('Uji SSH TLS juga dengan SNI SSH khusus (pengujian manual).')
 
-def status(port, tls, authority, version=None):
+def status(port, tls, authority, version=None, target='/'):
     with socket.create_connection(('127.0.0.1', port), timeout=5) as raw:
         with (context.wrap_socket(raw, server_hostname=host) if tls else raw) as conn:
-            request = f'GET / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n'
+            request = f'GET {target} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n'
             if version is not None:
                 request = request.replace('Connection: close', 'Connection: Upgrade')
                 request += (f'Upgrade: websocket\r\nSec-WebSocket-Version: {version}\r\n'
@@ -58,6 +58,8 @@ def status(port, tls, authority, version=None):
                 return int(reader.readline(512).split()[1])
 
 assert status(80, False, host) == 308
+assert status(80, False, host, target=f'http://{host}/?nathaya-smoke=1') == 308
+assert status(8080, False, host, target='http://not-owned.invalid/') == 400
 assert status(80, False, 'not-owned.invalid') == 400
 assert status(443, True, host, version=8) == 400
 PY

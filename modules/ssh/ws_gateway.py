@@ -59,7 +59,9 @@ def build_app(token, domain, upstream_port=18091, pool=None, aliases=()):
             if request.raw_path != '/':
                 tr.event('websocket', 'invalid_http_request')
                 raise web.HTTPNotFound()
-            if request.headers.get('Sec-WebSocket-Version') != '13' or not ws.can_prepare(request).ok:
+            versions = request.headers.getall('Sec-WebSocket-Version', [])
+            keys = request.headers.getall('Sec-WebSocket-Key', [])
+            if versions != ['13'] or len(keys) != 1 or not ws.can_prepare(request).ok:
                 tr.event('websocket', 'invalid_websocket_handshake')
                 raise web.HTTPBadRequest()
             try:

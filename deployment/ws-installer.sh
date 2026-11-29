@@ -245,13 +245,13 @@ render_proxy() {
         sni_route="use_backend nathaya_internal_tls_ssh if { req.ssl_sni -i $ssh_tls_sni }"
     fi
     local alias acl='# No SSH WS aliases configured' alias_sni='# No SSH WS alias SNI'
-    local host_check='http-request deny deny_status 400 unless allowed_host' alias_hosts= alias_sni_check='# No SSH WS alias SNI check'
+    local host_check='http-request set-var(txn.nathaya_reason) str(invalid_host) unless allowed_host' alias_hosts= alias_sni_check='# No SSH WS alias SNI check'
     for alias in "${ws_aliases[@]}"; do alias_hosts+=" $alias $alias:80 $alias:443"; done
     if (( ${#ws_aliases[@]} )); then
         acl="acl alias_host req.fhdr(host) -i$alias_hosts"
         alias_sni="use_backend nathaya_internal_tls_web if { req.ssl_sni -i ${ws_aliases[*]} }"
-        alias_sni_check="http-request deny deny_status 400 if { ssl_fc_sni -i ${ws_aliases[*]} } !alias_host"
-        host_check='http-request deny deny_status 400 unless allowed_host or alias_host !web_only ssh_path websocket websocket_conn method_get'
+        alias_sni_check="http-request set-var(txn.nathaya_reason) str(alias_sni_host_mismatch) if { ssl_fc_sni -i ${ws_aliases[*]} } !alias_host"
+        host_check='http-request set-var(txn.nathaya_reason) str(invalid_host) unless allowed_host or alias_host !web_only ssh_path websocket websocket_conn method_get'
     fi
     local silent_reject='tcp-request content reject if WAIT_END' silent_backend='# No silent fallback'
     if (( ssh_silent_compat )); then

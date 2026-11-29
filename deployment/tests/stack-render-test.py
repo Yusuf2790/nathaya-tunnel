@@ -34,6 +34,11 @@ with tempfile.TemporaryDirectory() as temp:
     assert 'listen 127.0.0.1:' not in nginx
     assert 'location = / {' in nginx and 'proxy_pass http://127.0.0.1:18080;' in nginx
     assert 'default_backend' not in http_frontend
+    assert 'no option accept-invalid-http-request' in http_frontend
+    assert 'proxy_set_header Upgrade $nathaya_ws_upgrade;' in nginx
+    assert 'proxy_set_header Proxy-Authorization "";' in nginx
+    assert 'grpc_set_header Proxy-Authorization "";' in nginx
+    assert 'server nginx_grpc unix@/run/nathaya-nginx/grpc.sock proto h2' in proxy
     for protocol, ws, grpc, ws_port, grpc_port in EXPECTED:
         assert all(inbounds[port]['listen'] == '127.0.0.1' for port in (ws_port, grpc_port))
         assert inbounds[ws_port]['protocol'] == protocol == inbounds[grpc_port]['protocol']

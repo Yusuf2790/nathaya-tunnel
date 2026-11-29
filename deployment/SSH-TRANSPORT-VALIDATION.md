@@ -44,6 +44,7 @@ git status --short
 git diff --check
 git diff
 bash -n install-dashboard.sh
+python3 -m py_compile deployment/render-stack.py modules/ssh/{ws_gateway,transport,backend}.py
 for f in deployment/*-installer.sh deployment/tests/*.sh; do bash -n "$f" || exit; done
 python3 -B deployment/tests/stack-render-test.py
 python3 -B deployment/tests/ssh-backend-test.py
@@ -85,7 +86,14 @@ dalam review Git. Jangan tampilkan isi konfigurasi/backup yang menyimpan rahasia
    512 MB dan 1 GB. Belum ada hasil benchmark.
 
 Troubleshooting: `sudo journalctl -u nathaya-ws -u nathaya-nginx -u nathaya-haproxy --since '-15 min'`.
-Cari `invalid_host`, `invalid_websocket_handshake`, `relay_authentication_failed`,
+Log HTTP HAProxy tidak memuat request line, query, atau header. Jika terlihat
+`state=PR--` dan `upstream=.../<NOSRV>` tanpa alasan kebijakan, periksa format
+HTTP dari capture yang disanitasi. Jika ada `reason=invalid_host`,
+`target_authority_mismatch`, atau `invalid_upgrade`, request sudah mencapai
+kebijakan HAProxy. Log error Nginx tetap terpisah dan bisa memuat URI saat
+terjadi error upstream; jangan bagikan log mentah atau menaruh rahasia di URI.
+
+Cari `invalid_websocket_handshake`, `relay_authentication_failed`,
 `upstream_timeout`, dan `resource_limit_reached`. Jangan unggah konfigurasi
 HAProxy yang memuat token internal. `502` pada WS/WSS bisa berarti backend
 penuh atau worker SSH tidak siap (misalnya tidak ada akun aktif).
