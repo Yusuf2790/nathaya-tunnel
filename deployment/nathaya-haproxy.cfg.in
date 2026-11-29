@@ -10,7 +10,6 @@ defaults
     mode tcp
     log global
     timeout connect 5s
-    timeout http-request 10s
     timeout client 30s
     timeout server 30s
     timeout tunnel 1h
@@ -26,7 +25,7 @@ frontend nathaya_tcp80
     acl http_request req.proto_http
     tcp-request content accept if raw_ssh or http_method or http_request
     @SILENT_REJECT@
-    use_backend nathaya_internal_http if http_method or http_request
+    use_backend nathaya_http_clear if http_method or http_request
     use_backend nathaya_ssh_raw if raw_ssh
     @SILENT_BACKEND@
 
@@ -43,10 +42,8 @@ frontend nathaya_tls_mux
     use_backend nathaya_internal_tls_web if { req.ssl_alpn -m str h2 }
     default_backend nathaya_internal_tls_mixed
 
-backend nathaya_internal_http
-    mode tcp
-    timeout server 1h
-    server http unix@/run/nathaya-haproxy/http.sock send-proxy-v2
+backend nathaya_http_clear
+    server nginx unix@/run/nathaya-nginx/clear.sock send-proxy-v2
 
 backend nathaya_internal_tls_web
     mode tcp
@@ -75,7 +72,7 @@ frontend nathaya_tls_inspect
     acl http_alpn ssl_fc_alpn -i http/1.1
     tcp-request content accept if http_alpn or raw_ssh or http_method or http_request
     @SILENT_REJECT@
-    use_backend nathaya_internal_http if http_alpn or http_method or http_request
+    use_backend nathaya_http_secure if http_alpn or http_method or http_request
     use_backend nathaya_ssh_raw if raw_ssh
     @SILENT_BACKEND@
 
@@ -91,100 +88,37 @@ backend nathaya_ssh_raw
     timeout server 1h
     server relay unix@/run/nathaya-ws/raw.sock send-proxy-v2
 
-frontend nathaya_public
-    mode http
-    option httplog
-    # Override the default request-line log: never record URI, headers, or credentials.
-    log-format "http frontend=%ft upstream=%b/%s status=%ST state=%tsc reason=%[var(txn.nathaya_reason)] total_ms=%Ta"
-    no option accept-invalid-http-request
-    bind unix@/run/nathaya-haproxy/http.sock mode 600 user haproxy group haproxy accept-proxy
+# The socket identifies the public ingress; HTTP headers do not select it.
+frontend nathaya_http_tls
+    mode tcp
+    option tcplog
     bind unix@/run/nathaya-haproxy/web-tls.sock mode 600 user haproxy group haproxy accept-proxy ssl crt @CERT@ alpn h2,http/1.1
+    use_backend nathaya_http_h2 if { ssl_fc_alpn -i h2 }
+    default_backend nathaya_http_secure
+
+frontend nathaya_alias_tls
+    mode tcp
+    option tcplog
+    bind unix@/run/nathaya-haproxy/alias-tls.sock mode 600 user haproxy group haproxy accept-proxy ssl crt @CERT@ alpn http/1.1
+    default_backend nathaya_http_alias
+
+frontend nathaya_http8080
+    mode tcp
+    option tcplog
     bind [::]:8080 v4v6
-    acl allowed_host req.fhdr(host) -i @DOMAIN@ @DOMAIN@:80 @DOMAIN@:443 @DOMAIN@:8080
-    acl upgrade_present hdr(Upgrade) -m found
-    acl websocket req.fhdr(Upgrade) -i websocket
-    acl websocket_conn req.hdr(Connection) -i upgrade
-    acl websocket_single req.fhdr_cnt(Upgrade) eq 1
-    acl websocket_body req.fhdr(Transfer-Encoding) -m found
-    acl websocket_body req.fhdr_cnt(Content-Length) gt 1
-    acl websocket_body req.fhdr(Content-Length) -m reg "[^0]"
-    acl ssh_path path -m str /
-    acl xray_ws path -m str /vless /vmess /trojan-ws /ss-ws
-    acl xray_grpc path_beg /vless-grpc/ /vmess-grpc/ /trojan-grpc/ /ss-grpc/
-    acl grpc_type hdr(Content-Type) -m beg -i application/grpc
-    acl method_get method GET
-    acl method_post method POST
-    acl web_only dst_port 8080
-    # On the private HTTP socket, PROXY v2 retains the original destination port.
-    acl secure_frontend ssl_fc
-    acl secure_frontend dst_port 443
-    acl is_connect method CONNECT
-    acl wire_h1 fc_http_major eq 1
-    acl absolute_target url -m reg -i "^https?://[^/?#]+/"
-    acl origin_target url -m beg /
-    acl path_is_origin path -m beg /
-    acl ambiguous_path path -m beg //
-    acl target_is_http url -m beg -i http://
-    acl authority_matches var(txn.host_authority),strcmp(txn.target_authority) eq 0
+    default_backend nathaya_http_redirect
 
-    http-request set-var(txn.nathaya_reason) str(method_not_supported) if is_connect
-    http-request deny deny_status 403 if is_connect
-    # Count parsed Host fields: HTTP/1 may fold equal Host values before ACLs.
-    # Conflicting Host values are rejected by the strict parser before routing.
-    http-request set-var(txn.nathaya_reason) str(invalid_host_count) unless { req.fhdr_cnt(host) eq 1 }
-    http-request deny deny_status 400 if { var(txn.nathaya_reason) -m found }
-    @ALIAS_HOST_ACL@
-    @ALIAS_SNI_CHECK@
-    @HOST_CHECK@
-    http-request deny deny_status 400 if { var(txn.nathaya_reason) -m found }
+backend nathaya_internal_tls_alias
+    server alias unix@/run/nathaya-haproxy/alias-tls.sock send-proxy-v2
 
-    # On HTTP/1, accept origin-form and absolute-form only. HTTP/2 pseudo-headers
-    # are parsed by HAProxy; do not rewrite its internal representation.
-    http-request set-var(txn.target_authority) url,lower,regsub(^http://,),field(1,/),regsub(:80$,) if wire_h1 absolute_target target_is_http
-    http-request set-var(txn.target_authority) url,lower,regsub(^https://,),field(1,/),regsub(:443$,) if wire_h1 absolute_target !target_is_http
-    http-request set-var(txn.host_authority) req.fhdr(host),lower,regsub(:80$,) if wire_h1 absolute_target target_is_http
-    http-request set-var(txn.host_authority) req.fhdr(host),lower,regsub(:443$,) if wire_h1 absolute_target !target_is_http
-    http-request set-var(txn.nathaya_reason) str(target_authority_mismatch) if wire_h1 absolute_target !authority_matches
-    http-request set-var(txn.nathaya_reason) str(invalid_target_form) if wire_h1 !origin_target !absolute_target
-    http-request set-var(txn.nathaya_reason) str(invalid_target_path) if !path_is_origin or ambiguous_path
-    http-request deny deny_status 400 if { var(txn.nathaya_reason) -m found }
-    http-request set-uri %[pathq] if wire_h1 absolute_target
+backend nathaya_http_secure
+    server nginx unix@/run/nathaya-nginx/secure.sock send-proxy-v2
 
-    http-request set-var(txn.nathaya_reason) str(upgrade_not_on_web_port) if upgrade_present web_only
-    http-request deny deny_status 404 if upgrade_present web_only
-    http-request set-var(txn.nathaya_reason) str(invalid_upgrade) if upgrade_present !websocket or upgrade_present !websocket_single or upgrade_present !websocket_conn or upgrade_present !method_get or upgrade_present websocket_body
-    http-request deny deny_status 400 if { var(txn.nathaya_reason) -m found }
-    http-request set-var(txn.nathaya_reason) str(ws_path_not_found) if upgrade_present !ssh_path !xray_ws
-    http-request deny deny_status 404 if upgrade_present !ssh_path !xray_ws
-    http-request set-var(txn.nathaya_reason) str(xray_requires_tls) if upgrade_present xray_ws !secure_frontend
-    http-request deny deny_status 403 if upgrade_present xray_ws !secure_frontend
-    http-request redirect prefix https://@DOMAIN@ code 308 if !secure_frontend !upgrade_present
-    http-request set-var(txn.nathaya_reason) str(http_path_not_found) if !upgrade_present !xray_grpc
-    http-request deny deny_status 404 if !upgrade_present !xray_grpc
-    http-request set-var(txn.nathaya_reason) str(invalid_grpc_request) if !upgrade_present xray_grpc !grpc_type or !upgrade_present xray_grpc !method_post
-    http-request deny deny_status 400 if { var(txn.nathaya_reason) -m found }
-    http-request del-header Proxy-Authorization
-    http-request del-header Proxy-Connection
-    use_backend nathaya_nginx_ws if upgrade_present
-    use_backend nathaya_nginx_grpc if !upgrade_present xray_grpc secure_frontend
+backend nathaya_http_h2
+    server nginx unix@/run/nathaya-nginx/h2.sock send-proxy-v2
 
-backend nathaya_nginx_ws
-    mode http
-    http-request del-header Forwarded
-    http-request del-header X-Real-IP
-    http-request set-header X-Forwarded-For %[src]
-    http-request del-header X-Nathaya-Source-IP
-    http-request del-header X-Nathaya-Relay-Auth
-    http-request set-header X-Nathaya-Source-IP %[src] if { path -m str / }
-    http-request set-header X-Nathaya-Relay-Auth @TOKEN@ if { path -m str / }
-    server nginx_ws unix@/run/nathaya-nginx/ws.sock
+backend nathaya_http_alias
+    server nginx unix@/run/nathaya-nginx/alias.sock send-proxy-v2
 
-backend nathaya_nginx_grpc
-    mode http
-    timeout server 1h
-    http-request del-header Forwarded
-    http-request del-header X-Real-IP
-    http-request del-header X-Nathaya-Source-IP
-    http-request del-header X-Nathaya-Relay-Auth
-    http-request set-header X-Forwarded-For %[src]
-    server nginx_grpc unix@/run/nathaya-nginx/grpc.sock proto h2
+backend nathaya_http_redirect
+    server nginx unix@/run/nathaya-nginx/redirect.sock send-proxy-v2

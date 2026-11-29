@@ -165,7 +165,7 @@ ssh_detail_lines() {
         done
     fi
     if declare -F port_state >/dev/null && systemctl is-active --quiet nathaya-ws.service &&
-       systemctl is-active --quiet nathaya-nginx.service && [[ -S /run/nathaya-nginx/ws.sock ]]; then
+       systemctl is-active --quiet nathaya-nginx.service && [[ -S /run/nathaya-nginx/clear.sock && -S /run/nathaya-nginx/secure.sock ]]; then
         if [[ $(port_state nathaya-haproxy.service TCP 80) == ON ]]; then ssh_row 'SSH WS' '80 /'; fi
         if [[ $(port_state nathaya-haproxy.service TCP 443) == ON ]]; then ssh_row 'SSH TLS / WSS' '443 (WSS path /)'; fi
     fi

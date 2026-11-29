@@ -1,6 +1,7 @@
 [Unit]
 Description=Nathaya WS and WSS frontend
-After=network.target nathaya-ws.service
+After=network.target nathaya-ws.service nathaya-nginx.service
+Wants=nathaya-nginx.service
 Requires=nathaya-ws.service
 
 [Service]

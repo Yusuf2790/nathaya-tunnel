@@ -135,6 +135,10 @@ async def exercise(work, haproxy, nginx_bin):
 
     async def fake_nginx(request):
         xray_hits.append(request.path)
+        if (request.headers.get('X-Forwarded-For') != '127.0.0.1' or
+                any(name in request.headers for name in ('X-Nathaya-Relay-Auth', 'X-Nathaya-Source-IP',
+                                                         'Proxy-Authorization', 'Forwarded', 'X-Real-IP'))):
+            raise web.HTTPBadRequest()
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         await ws.send_bytes(request.path.encode())
@@ -165,7 +169,9 @@ async def exercise(work, haproxy, nginx_bin):
     renderer_spec.loader.exec_module(renderer)
     routes = [(kind, path, grpc, xray_fixture.addresses[0][1], grpc_port)
               for kind, path, grpc, _, _ in renderer.ROUTES]
-    renderer.render_nginx(work, socket_dir=str(work), ssh_port=gateway_port, routes=routes)
+    (work / 'relay-token.conf').write_text(f'set $nathaya_relay_token {TOKEN};\n')
+    (work / 'relay-token.conf').chmod(0o600)
+    renderer.render_nginx(work, DOMAIN, (ALIAS,), socket_dir=str(work), ssh_port=gateway_port, routes=routes)
     cfg = (template.replace('    user haproxy\n    group haproxy\n', '')
            .replace('mode 600 user haproxy group haproxy', 'mode 600')
            .replace('/run/nathaya-haproxy/', str(work) + '/')
@@ -173,9 +179,7 @@ async def exercise(work, haproxy, nginx_bin):
            .replace('/run/nathaya-nginx/', str(work) + '/')
            .replace('[::]:80 v4v6', f'127.0.0.1:{http}')
            .replace('[::]:443 v4v6', f'127.0.0.1:{https}')
-           .replace('[::]:8080 v4v6', f'127.0.0.1:{extra_http}')
-           .replace('dst_port 8080', f'dst_port {extra_http}')
-           .replace('dst_port 443', f'dst_port {https}'))
+           .replace('[::]:8080 v4v6', f'127.0.0.1:{extra_http}'))
     config = work / 'haproxy.cfg'
     config.write_text(cfg)
     process = nginx_process = None
@@ -184,7 +188,7 @@ async def exercise(work, haproxy, nginx_bin):
         subprocess.run([nginx_bin, '-t', '-p', str(work) + '/', '-c', str(work / 'nginx.conf')], check=True)
         nginx_process = subprocess.Popen([nginx_bin, '-p', str(work) + '/', '-c', str(work / 'nginx.conf'), '-g', 'daemon off;'])
         for _ in range(50):
-            if (work / 'ws.sock').is_socket() and (work / 'grpc.sock').is_socket():
+            if all((work / name).is_socket() for name in renderer.NGINX_INGRESS):
                 break
             await asyncio.sleep(0.1)
         else:
@@ -315,16 +319,15 @@ async def exercise(work, haproxy, nginx_bin):
                                f'GET http://{target_host}/ HTTP/1.1\r\nHost: {host_header}\r\n\r\n', (b'308',))
 
         before_rejected = (len(captures), len(xray_hits))
-        # HAProxy HTTP/1 folds matching Host lines before the ACL sees the headers.
-        # A 308 here is a local canonical redirect, not a backend request.
+        # Nginx is the only public HTTP parser; unlike the old HAProxy HTTP
+        # frontend it rejects even equivalent duplicate Host field lines.
         for name, second_host in (('identical Host', DOMAIN), ('case-equivalent Host', DOMAIN.upper())):
-            redirected = await request_head(name, extra_http,
-                                            f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nHost: {second_host}\r\n\r\n', (b'308',))
-            assert f'location: https://{DOMAIN}/\r\n'.encode() in redirected.lower(), f'{name}: expected canonical redirect'
+            await request_head(name, extra_http,
+                               f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nHost: {second_host}\r\n\r\n', (b'400',))
         for name, payload, expected_status in (
-            ('CONNECT disabled', f'CONNECT {DOMAIN}:109 HTTP/1.1\r\nHost: {DOMAIN}:109\r\n\r\n', (b'400', b'403')),
+            ('CONNECT disabled', f'CONNECT {DOMAIN}:109 HTTP/1.1\r\nHost: {DOMAIN}:109\r\n\r\n', (b'400', b'403', b'405')),
             ('foreign absolute authority', f'GET http://foreign.example.test/ HTTP/1.1\r\nHost: {DOMAIN}\r\n\r\n', (b'400',)),
-            ('invalid header name', f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nMalformed Header: value\r\n\r\n', (b'400',)),
+            ('invalid HTTP version', f'GET / HTTP/not-a-version\r\nHost: {DOMAIN}\r\n\r\n', (b'400',)),
             ('invalid Content-Length', f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nContent-Length: invalid\r\n\r\n', (b'400',)),
             ('conflicting Content-Length', f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n', (b'400',)),
             ('conflicting Host', f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nHost: {ALIAS}\r\n\r\n', (b'400',)),
@@ -432,9 +435,7 @@ async def exercise(work, haproxy, nginx_bin):
         await upstream.wait_closed()
 
     logs = proxy_log.read_text(errors='replace')
-    assert 'http frontend=nathaya_public' in logs
-    assert any('status=400' in line and ('reason=invalid_host_count' in line or 'state=PR--' in line)
-               for line in logs.splitlines()), 'missing HAProxy rejection log'
+    assert 'nathaya_tcp80' in logs and 'nathaya_http8080' in logs, 'missing TCP ingress logs'
     assert 'fixture-proxy-log-sentinel' not in logs
     assert TOKEN not in logs
     assert '/ordinary?x=1' not in logs

@@ -48,7 +48,7 @@ show_port_info() {
     port_info_row nathaya-ws.service TCP 18080 'Gateway SSH WS'
     port_info_row nathaya-dropbear.service TCP 18091 'Relay SSH'
     printf '  Nginx WS/gRPC: socket Unix privat\n'
-    if systemctl is-active --quiet nathaya-nginx.service && [[ -S /run/nathaya-nginx/ws.sock && -S /run/nathaya-nginx/grpc.sock ]]; then
+    if systemctl is-active --quiet nathaya-nginx.service && [[ -S /run/nathaya-nginx/clear.sock && -S /run/nathaya-nginx/secure.sock && -S /run/nathaya-nginx/h2.sock ]]; then
         printf '  Nginx WS/gRPC: ON\n'
     else
         printf '  Nginx WS/gRPC: OFF\n'

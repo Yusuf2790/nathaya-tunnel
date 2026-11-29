@@ -15,6 +15,7 @@ from aiohttp import WSMsgType, web
 # -I does not include the script directory. This directory is owned by the installer.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import transport as tr
+from raw_gateway import raw_handler
 
 
 def credentials():
@@ -111,32 +112,6 @@ def build_app(token, domain, upstream_port=18091, pool=None, aliases=()):
     app = web.Application()
     app.router.add_get('/', relay, allow_head=False)
     return app
-
-
-def raw_handler(token, trusted_uid, upstream_port=18091, pool=None):
-    pool = pool if pool is not None else tr.Pool('ssh_tcp_tls', 64)
-
-    async def handle(reader, client):
-        if not pool.enter():
-            client.close()
-            return
-        target = None
-        try:
-            peer = await asyncio.wait_for(tr.proxy_ip(reader, client, trusted_uid), tr.HANDSHAKE)
-            incoming, target = await tr.open_relay(token, peer, upstream_port)
-            await tr.pumps(tr.pipe(reader, target), tr.pipe(incoming, client), half_close=True)
-        except tr.Failure as exc:
-            tr.event('ssh_tcp_tls', exc.args[0])
-        except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
-            tr.event('ssh_tcp_tls', 'handshake_failed_or_disconnect')
-        finally:
-            try:
-                client.close()
-                if target is not None:
-                    await tr.close_writer(target)
-            finally:
-                pool.leave()
-    return handle
 
 
 async def main():

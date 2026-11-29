@@ -20,7 +20,8 @@ select_ws_units() {
                 { cmp -s -- "$file" "$source_dir/deployment/$unit" ||
                     cmp -s -- "$file" "$source_dir/deployment/legacy/$unit" ||
                     cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-redesign.service" ||
-                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-retirement.service"; } || conflict "$file"
+                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-retirement.service" ||
+                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-tcp-ingress.service"; } || conflict "$file"
         fi
         if exists "$link"; then
             [[ -L "$link" && -f "$file" ]] && owned "$link" &&
@@ -240,30 +241,22 @@ finish_proxy_apt() {
 }
 
 render_proxy() {
-    local cert="$1" line token sni_route='# No dedicated SSH TLS SNI configured'
+    local cert="$1" line sni_route='# No dedicated SSH TLS SNI configured'
     if [[ -n "$ssh_tls_sni" ]]; then
         sni_route="use_backend nathaya_internal_tls_ssh if { req.ssl_sni -i $ssh_tls_sni }"
     fi
-    local alias acl='# No SSH WS aliases configured' alias_sni='# No SSH WS alias SNI'
-    local host_check='http-request set-var(txn.nathaya_reason) str(invalid_host) unless allowed_host' alias_hosts= alias_sni_check='# No SSH WS alias SNI check'
-    for alias in "${ws_aliases[@]}"; do alias_hosts+=" $alias $alias:80 $alias:443"; done
+    local alias_sni='# No SSH WS alias SNI'
     if (( ${#ws_aliases[@]} )); then
-        acl="acl alias_host req.fhdr(host) -i$alias_hosts"
-        alias_sni="use_backend nathaya_internal_tls_web if { req.ssl_sni -i ${ws_aliases[*]} }"
-        alias_sni_check="http-request set-var(txn.nathaya_reason) str(alias_sni_host_mismatch) if { ssl_fc_sni -i ${ws_aliases[*]} } !alias_host"
-        host_check='http-request set-var(txn.nathaya_reason) str(invalid_host) unless allowed_host or alias_host !web_only ssh_path websocket websocket_conn method_get'
+        alias_sni="use_backend nathaya_internal_tls_alias if { req.ssl_sni -i ${ws_aliases[*]} }"
     fi
     local silent_reject='tcp-request content reject if WAIT_END' silent_backend='# No silent fallback'
     if (( ssh_silent_compat )); then
         silent_reject='tcp-request content reject if WAIT_END { req.len gt 0 }'
         silent_backend='default_backend nathaya_ssh_raw'
     fi
-    token=$(cat -- "$stage/ws/relay.key")
     while IFS= read -r line || [[ -n "$line" ]]; do
-        line=${line//@DOMAIN@/$ws_domain}; line=${line//@CERT@/$cert}; line=${line//@TOKEN@/$token}
+        line=${line//@CERT@/$cert}
         line=${line//@SSH_SNI_ROUTE@/$sni_route}; line=${line//@ALIAS_SNI_ROUTE@/$alias_sni}
-        line=${line//@ALIAS_HOST_ACL@/$acl}; line=${line//@HOST_CHECK@/$host_check}
-        line=${line//@ALIAS_SNI_CHECK@/$alias_sni_check}
         line=${line//@SILENT_REJECT@/$silent_reject}; line=${line//@SILENT_BACKEND@/$silent_backend}
         printf '%s\n' "$line"
     done < "$source_dir/deployment/nathaya-haproxy.cfg.in"

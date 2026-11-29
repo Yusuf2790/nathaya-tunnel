@@ -55,63 +55,147 @@ def render_xray(directory):
                'outboundTag': 'deny'}]}}, indent=2) + '\n')
 
 
-def render_nginx(directory, socket_dir='/run/nathaya-nginx', ssh_port=18080, routes=ROUTES):
+NGINX_INGRESS = ('clear.sock', 'redirect.sock', 'secure.sock', 'h2.sock', 'alias.sock')
+
+
+def render_nginx(directory, domain, aliases=(), socket_dir='/run/nathaya-nginx', ssh_port=18080, routes=ROUTES):
+    # Both direct callers and the installer use this renderer. Never interpolate
+    # unvalidated DNS labels into a config expression.
+    names = (domain, *aliases)
+    if any(not re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+'
+                            r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', name) for name in names):
+        raise ValueError('invalid ingress hostname')
+    host_map = ''.join(f'        {name}{port} {kind};\n'
+                       for kind, hosts, ports in (('canonical', (domain,), ('', ':80', ':443', ':8080')),
+                                                   ('alias', aliases, ('', ':80', ':443')))
+                       for name in hosts for port in ports)
     temp = ''.join(f'    {kind}_temp_path tmp-{kind};\n' for kind in ('client_body', 'proxy', 'fastcgi', 'uwsgi', 'scgi'))
-    # Each location explicitly supplies headers; a single proxy_set_header in a child
-    # otherwise disables inheritance of every parent's proxy_set_header directive.
-    def ws_location(path, port, is_ssh=False):
-        match = '$request_uri != "/"' if is_ssh else f'$request_uri !~ "^{path}([?]|$)"'
-        meta = '' if is_ssh else ('            proxy_set_header X-Nathaya-Relay-Auth "";\n'
-                                  '            proxy_set_header X-Nathaya-Source-IP "";\n')
-        return f'''        location = {path} {{
-            if ({match}) {{ return 404; }}
-            proxy_http_version 1.1;
+    # $request retains the original authority. $request_uri is the raw path/query,
+    # including for absolute-form. Compare authority to the actual Host field,
+    # accepting only case folding and the scheme's default port equivalence.
+    maps = r'''    map $request $nathaya_target {
+        default invalid;
+        "~^[A-Z][A-Z0-9_-]* +/[^ ]* +HTTP/[0-9.]+$" origin;
+        "~*^[A-Z][A-Z0-9_-]* +http(s?)://([^/ ?#|]+)(?=/)[^ ]+ +HTTP/[0-9.]+$" "$1|$2";
+    }
+    map "$nathaya_target|$http_host" $nathaya_target_ok {
+        default 0;
+        "~^origin[|]" 1;
+        "~*^s?[|]([^|]+)[|]\1$" 1;
+        "~*^[|]([^:|]+)(?::80)?[|]\1(?::80)?$" 1;
+        "~*^s[|]([^:|]+)(?::443)?[|]\1(?::443)?$" 1;
+    }
+    map $http_connection $nathaya_conn_upgrade {
+        default 0;
+        "~*(^|,)[[:space:]]*upgrade[[:space:]]*(,|$)" 1;
+    }
+    map "$server_protocol:$request_method:$http_upgrade:$nathaya_conn_upgrade:$http_content_length:$http_transfer_encoding" $nathaya_ws_ok {
+        default 0;
+        "~*^HTTP/1[.]1:GET:websocket:1:0*:$" 1;
+    }
+'''
+    proxy_headers = '''            proxy_http_version 1.1;
+            proxy_pass_request_body off;
+            proxy_set_header Content-Length "";
+            proxy_set_header Transfer-Encoding "";
             proxy_set_header Host $http_host;
-            if ($nathaya_ws_upgrade = "") {{ return 400; }}
-            proxy_set_header Upgrade $nathaya_ws_upgrade;
-            proxy_set_header Connection "upgrade";
+            proxy_set_header Upgrade websocket;
+            proxy_set_header Connection upgrade;
             proxy_set_header Proxy-Authorization "";
             proxy_set_header Proxy-Connection "";
+            proxy_set_header Forwarded "";
+            proxy_set_header X-Real-IP "";
+            proxy_set_header X-Forwarded-For $proxy_protocol_addr;
             proxy_buffering off;
-{meta}            proxy_pass http://127.0.0.1:{port};
-        }}
 '''
 
-    ws = ws_location('/', ssh_port, True) + ''.join(ws_location(path, port) for _, path, _, port, _ in routes)
+    def ws_location(path, port, ssh=False, forbidden=False):
+        path_check = '$request_uri != "/"' if ssh else f'$request_uri !~ "^{path}([?]|$)"'
+        block = f'''        location = {path} {{
+            if ({path_check}) {{ return 404; }}
+            if ($http_upgrade = "") {{ return 404; }}
+            if ($nathaya_ws_ok = 0) {{ return 400; }}
+'''
+        if forbidden:
+            return block + '            return 403;\n        }\n'
+        meta = (f'            include {socket_dir}/relay-token.conf;\n'
+                '            proxy_set_header X-Nathaya-Relay-Auth $nathaya_relay_token;\n'
+                '            proxy_set_header X-Nathaya-Source-IP $proxy_protocol_addr;\n' if ssh else
+                '            proxy_set_header X-Nathaya-Relay-Auth "";\n'
+                '            proxy_set_header X-Nathaya-Source-IP "";\n')
+        # Include an explicit URI so an absolute-form request is emitted in
+        # origin-form on the fixed upstream. The path was checked above.
+        return block + proxy_headers + meta + f'            proxy_pass http://127.0.0.1:{port}{path};\n        }}\n'
+
     grpc = ''.join(f'''        location ^~ /{name}/ {{
             if ($request_uri !~ "^/{name}/") {{ return 404; }}
+            if ($http_upgrade != "") {{ return 404; }}
+            if ($request_method != POST) {{ return 400; }}
+            if ($content_type !~* "^application/grpc([+;]|$)") {{ return 400; }}
+            client_max_body_size 0;
+            grpc_read_timeout 1h;
+            grpc_send_timeout 1h;
             grpc_set_header Host $http_host;
             grpc_set_header Proxy-Authorization "";
             grpc_set_header Proxy-Connection "";
+            grpc_set_header Forwarded "";
+            grpc_set_header X-Real-IP "";
+            grpc_set_header X-Forwarded-For $proxy_protocol_addr;
             grpc_set_header X-Nathaya-Relay-Auth "";
             grpc_set_header X-Nathaya-Source-IP "";
             grpc_pass grpc://127.0.0.1:{port};
         }}
 ''' for _, _, name, _, port in routes)
+
+    def ingress(name, h2=False):
+        clear, redirect, alias = name == 'clear', name == 'redirect', name == 'alias'
+        block = f'''    server {{
+        listen unix:{socket_dir}/{name}.sock proxy_protocol{' http2' if h2 else ''};
+        if ($proxy_protocol_addr = "") {{ return 400; }}
+        if ($request_method = CONNECT) {{ return 403; }}
+        if ($nathaya_target_ok = 0) {{ return 400; }}
+        if ($request_uri ~ "^(//|[^/])|#") {{ return 400; }}
+        if ($nathaya_host = invalid) {{ return 400; }}
+'''
+        if alias:
+            block += '        if ($nathaya_host != alias) { return 400; }\n'
+        if redirect or h2:
+            block += '        if ($nathaya_host != canonical) { return 400; }\n'
+        elif not alias:
+            block += '        if ($nathaya_bad_alias = 1) { return 400; }\n'
+        else:
+            block += '        if ($nathaya_ws_ok = 0) { return 400; }\n        if ($request_uri != "/") { return 400; }\n'
+        if redirect:
+            block += '        if ($http_upgrade != "") { return 404; }\n'
+        if clear or redirect:
+            block += f'        if ($http_upgrade = "") {{ return 308 https://{domain}$request_uri; }}\n'
+        if not redirect and not h2:
+            block += '        proxy_read_timeout 15m;\n        proxy_send_timeout 15m;\n'
+            block += ws_location('/', ssh_port, ssh=True)
+            if not alias:
+                block += ''.join(ws_location(path, port, forbidden=clear) for _, path, _, port, _ in routes)
+        if (not clear and not redirect and not alias):
+            block += grpc
+        return block + '        location / { return 404; }\n    }\n'
+
+    blocks = ''.join(ingress(socket[:-5], h2=socket == 'h2.sock') for socket in NGINX_INGRESS)
     write(directory / 'nginx.conf', f'''worker_processes 1;
-error_log stderr warn;
+error_log stderr crit;
 pid nginx.pid;
 events {{ worker_connections 512; }}
 http {{
     access_log off;
-    map $http_upgrade $nathaya_ws_upgrade {{
-        default "";
-        ~*^websocket$ websocket;
+    ignore_invalid_headers on;
+    client_header_timeout 10s;
+    map $http_host $nathaya_host {{
+        default invalid;
+{host_map}    }}
+{maps}    map "$nathaya_host:$nathaya_ws_ok:$request_uri" $nathaya_bad_alias {{
+        default 0;
+        "alias:1:/" 0;
+        ~^alias: 1;
     }}
-{temp}    server {{
-        listen unix:{socket_dir}/ws.sock;
-        proxy_read_timeout 15m;
-        proxy_send_timeout 15m;
-{ws}        location / {{ return 404; }}
-    }}
-    server {{
-        listen unix:{socket_dir}/grpc.sock http2;
-        client_max_body_size 0;
-        grpc_read_timeout 1h;
-        grpc_send_timeout 1h;
-{grpc}        location / {{ return 404; }}
-    }}
-}}
+{temp}{blocks}}}
 ''', 0o644)
 
 
@@ -162,5 +246,5 @@ verb 3
 
 if __name__ == '__main__':
     render_xray(Path(sys.argv[1]))
-    render_nginx(Path(sys.argv[1]))
+    render_nginx(Path(sys.argv[1]), sys.argv[3], sys.argv[4:])
     render_vpn(Path(sys.argv[1]), sys.argv[2], sys.argv[3])

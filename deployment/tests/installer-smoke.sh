@@ -209,6 +209,12 @@ expect_failure "$host" 'Rollback deployment selesai'
    $(cat "$host/state/nathaya-traffic.timer") == active ]] || fail 'rollback upgrade tidak memulihkan berkas/timer'
 for f in "${persist[@]}"; do [[ $(cat "$host/$f") == "fixture $f" ]] || fail "data berubah sesudah rollback: $f"; done
 
+# Upgrade from the former HTTP ingress units; verify a failed cutover restores them.
+for old_unit in nathaya-nginx nathaya-haproxy; do
+    cp "$repo/deployment/legacy/$old_unit-pre-tcp-ingress.service" "$host/etc/systemd/system/$old_unit.service"
+done
+printf '# former ingress fixture\n' >> "$host/etc/nathaya-tunnel/managed-ws/haproxy.cfg"
+cp "$host/etc/nathaya-tunnel/managed-ws/haproxy.cfg" "$work/former-ingress.cfg"
 # HAProxy failure during an upgrade must not restart a still-working TCP 109 service.
 : > "$host/state/actions"
 touch "$host/state/fail-nathaya-haproxy.service"
@@ -216,6 +222,12 @@ expect_failure "$host" 'Rollback deployment selesai'
 if grep -Fxq 'stop nathaya-dropbear.service' "$host/state/actions"; then fail 'TCP 109 ikut dihentikan'; fi
 [[ $(cat "$host/state/nathaya-dropbear.service") == active && $(cat "$host/state/nathaya-haproxy.service") == active ]] ||
     fail 'rollback frontend gagal memulihkan layanan'
+for old_unit in nathaya-nginx nathaya-haproxy; do
+    cmp -s "$repo/deployment/legacy/$old_unit-pre-tcp-ingress.service" "$host/etc/systemd/system/$old_unit.service" ||
+        fail 'rollback ingress tidak memulihkan unit lama'
+done
+cmp -s "$work/former-ingress.cfg" "$host/etc/nathaya-tunnel/managed-ws/haproxy.cfg" || fail 'rollback ingress tidak memulihkan konfigurasi lama'
+run_installer "$host" > "$work/ingress-upgraded.out"
 
 host=$(fixture ws-preflight)
 touch "$host/state/want-package" "$host/state/conflict-80"

@@ -192,7 +192,7 @@ OpenVPN memakai paket distro melalui APT. OpenVPN memerlukan `/dev/net/tun`.
 | TCP 8080 | Publik / HAProxy | HTTP redirect; tidak menerima upgrade WebSocket |
 | TCP 109/143 | Publik / Dropbear | SSH langsung; instal ulang mempertahankan port admin Nathaya |
 | TCP 1194, UDP 2200 | Publik / OpenVPN | Listener terpisah dengan autentikasi sertifikat |
-| Socket Unix `ws.sock` / `grpc.sock` | Privat `/run/nathaya-nginx/` | Nginx memisahkan rute SSH WS dan Xray WS/gRPC h2c; TCP 1010/1013 tidak lagi dipakai |
+| Socket Unix `clear`, `redirect`, `secure`, `h2`, `alias` (`.sock`) | Privat `/run/nathaya-nginx/` | Nginx memproses HTTP dari HAProxy dengan PROXY v2 dan merutekan SSH WS serta Xray. TCP 1010/1013 tidak dipakai |
 | TCP 10001–10008 | Loopback / Xray | Inbound sesuai tabel rute di bawah |
 | TCP 18080/18091 | Loopback | Gateway dan relay SSH |
 | TCP 7100/7200/7300 | Loopback bila dipasang | BadVPN `udpgw` |

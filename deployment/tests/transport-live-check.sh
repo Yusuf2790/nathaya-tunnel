@@ -7,7 +7,7 @@ domain=$(cat /etc/nathaya-tunnel/managed-ws/domain)
 for svc in nathaya-{dropbear,ws,nginx,haproxy,xray,openvpn-tcp,openvpn-udp}.service; do
     systemctl is-active --quiet "$svc" || { printf 'Inactive: %s\n' "$svc" >&2; exit 1; }
 done
-for sock in /run/nathaya-nginx/{ws,grpc}.sock /run/nathaya-ws/raw.sock; do
+for sock in /run/nathaya-nginx/{clear,redirect,secure,h2,alias}.sock /run/nathaya-ws/raw.sock; do
     [[ -S "$sock" && ! -L "$sock" ]]
 done
 [[ $(stat -c '%a:%G' /run/nathaya-nginx) == 750:haproxy ]]
@@ -20,6 +20,7 @@ ss -Hltn | awk '$4 ~ /:(1010|1013)$/ { print "Unexpected old TCP listener: " $4;
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 sed "s|/run/nathaya-nginx/|$tmp/|g" /etc/nathaya-tunnel/managed-stack/nginx.conf > "$tmp/nginx.conf"
+printf 'set $nathaya_relay_token "syntax-check-only";\n' > "$tmp/relay-token.conf"
 /usr/sbin/nginx -t -p "$tmp/" -c "$tmp/nginx.conf"
 python3 -IB - "$domain" <<'PY'
 import socket, ssl, sys

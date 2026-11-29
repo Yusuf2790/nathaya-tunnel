@@ -33,7 +33,8 @@ select_stack() {
         if exists "$file"; then
             [[ -f "$file" && ! -L "$file" ]] && owned "$file" &&
                 { cmp -s -- "$file" "$source_dir/deployment/$unit" ||
-                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-redesign.service"; } || conflict "$file"
+                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-redesign.service" ||
+                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-tcp-ingress.service"; } || conflict "$file"
         fi
         if exists "$link"; then
             [[ -L "$link" && -f "$file" ]] && owned "$link" &&
@@ -130,6 +131,7 @@ validate_stack() {
         return 1
     fi
     sed "s|/run/nathaya-nginx/|$d/|g" "$d/nginx.conf" > "$d/nginx-test.conf" || return 1
+    printf 'set $nathaya_relay_token "syntax-check-only";\n' > "$d/relay-token.conf" || return 1
     /usr/sbin/nginx -t -p "$d/" -c "$d/nginx-test.conf" || return 1
     for proto in tcp udp; do
         # Resolve paths to staged credentials, then parse the config without starting a listener.
@@ -159,7 +161,7 @@ check_nginx_sockets() {
     group=$(getent group haproxy | cut -d: -f3) || die 'grup haproxy tidak tersedia'
     [[ -n "$group" && -d "$nginx_runtime" && $(stat -c '%a:%g' "$nginx_runtime") == "750:$group" ]] ||
         die 'Direktori socket Nginx tidak terlindungi.'
-    for sock in ws.sock grpc.sock; do
+    for sock in clear.sock redirect.sock secure.sock h2.sock alias.sock; do
         [[ -S "$nginx_runtime/$sock" && ! -L "$nginx_runtime/$sock" ]] || die "Socket Nginx tidak aktif: $sock"
     done
     runuser -u haproxy -- "$python_bin" -IB -c '
@@ -168,7 +170,7 @@ for path in sys.argv[1:]:
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(2)
         client.connect(path)
-' "$nginx_runtime/ws.sock" "$nginx_runtime/grpc.sock" || die 'Worker HAProxy tidak dapat membuka socket Nginx.'
+' "$nginx_runtime"/{clear,redirect,secure,h2,alias}.sock || die 'Worker HAProxy tidak dapat membuka socket Nginx.'
 }
 
 stage_stack() {
@@ -180,7 +182,7 @@ stage_stack() {
         install -m 0600 -- "$stack_config/xray-credentials.json" "$d/xray-credentials.json"
     fi
     vpn_credentials "$d" > "$backup/openvpn-pki.log" 2>&1
-    "$python_bin" -IB "$source_dir/deployment/render-stack.py" "$d" "$stack_config" "$ws_domain" \
+    "$python_bin" -IB "$source_dir/deployment/render-stack.py" "$d" "$stack_config" "$ws_domain" "${ws_aliases[@]}" \
         > "$backup/stack-render.log" 2>&1 || die 'Gagal menyiapkan konfigurasi/kredensial stack; lihat stack-render.log'
     validate_stack "$d" > "$backup/stack-verify.log" 2>&1 || die 'Validasi stack gagal; lihat stack-verify.log (root).'
 }

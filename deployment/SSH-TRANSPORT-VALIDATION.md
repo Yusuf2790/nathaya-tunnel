@@ -6,6 +6,36 @@ lalu mengirim SSH mentah bukan WebSocket RFC 6455; sukses HTTP `101` atau
 terbacanya `SSH-2.0` juga bukan bukti login maupun forwarding berhasil.
 Gunakan WS biner standar, bukan payload raw-after-HTTP atau Host pihak ketiga.
 
+## Arsitektur dan handshake raw
+
+HAProxy hanya memproses TCP/TLS: identifikasi awal SSH di port bersama,
+ClientHello/SNI, ALPN, dan PROXY v2. TCP 80 HTTP masuk ke `clear.sock`; TCP
+8080 ke `redirect.sock`. HTTP dari TLS memakai `secure.sock`, `h2.sock`, atau
+`alias.sock`. Nginx memvalidasi HTTP, Host dan authority; lalu memilih SSH WS
+`/`, Xray WS, atau gRPC. Socket dibatasi oleh direktori mode 0750 dengan grup
+HAProxy. Alamat bersumber dari PROXY protocol, bukan header klien. Kredensial
+relay disediakan systemd dan dipasang sebagai include mode 0600; tidak ada
+secret di template Nginx atau konfigurasi HAProxy baru.
+
+**Handshake raw bukan protokol publik baru.** Klien mengirim identifikasi SSH
+standar `SSH-2.0-...
+` langsung atau di dalam TLS. Pada port bersama, mode
+ketat menunggu identifikasi klien; direct 109/143 atau SNI SSH khusus tetap
+mendukung klien server-first. Mode silent kompatibilitas tetap opt-in.
+
+1. HAProxy mengirim PROXY v2 ke `/run/nathaya-ws/raw.sock`. Gateway memeriksa
+   UID HAProxy via `SO_PEERCRED` sebelum membaca header. Hanya perintah PROXY
+   TCP/IPv4 atau TCP/IPv6 dengan panjang valid (maks. 512 byte payload) yang
+   diterima; batas baca 5 detik.
+2. Gateway hanya membuka relay `127.0.0.1:18091`. Ia mengirim
+   `NATHAYA1 <token-internal> <IP-sumber>
+` dan menunggu `OK
+`. Respons itu
+   mengautentikasi metadata relay, bukan akun SSH.
+3. Setelah ACK, Asyncio memompa byte SSH dua arah tanpa framing tambahan.
+   Batas chunk 32 KiB, timeout drain/half-close 15 detik, idle baca per arah
+   900 detik, dan maksimum 64 sesi raw/TLS. WS tetap jalur RFC 6455 terpisah.
+
 ## Update dan rollback
 
 - **Fresh install:** ikuti bagian persiapan domain, Xray, dan OpenVPN di README.
@@ -44,10 +74,11 @@ git status --short
 git diff --check
 git diff
 bash -n install-dashboard.sh
-python3 -m py_compile deployment/render-stack.py modules/ssh/{ws_gateway,transport,backend}.py
+python3 -m py_compile deployment/render-stack.py modules/ssh/{ws_gateway,raw_gateway,transport,nginx_credentials,backend}.py
 for f in deployment/*-installer.sh deployment/tests/*.sh; do bash -n "$f" || exit; done
 python3 -B deployment/tests/stack-render-test.py
 python3 -B deployment/tests/ssh-backend-test.py
+python3 -B deployment/tests/raw-gateway-test.py
 timeout 90s python3 -B deployment/tests/ws-proxy-test.py
 NATHAYA_TEST_STRICT=1 timeout 90s python3 -B deployment/tests/ws-proxy-test.py
 bash deployment/tests/domain-tls-test.sh
@@ -86,14 +117,12 @@ dalam review Git. Jangan tampilkan isi konfigurasi/backup yang menyimpan rahasia
    512 MB dan 1 GB. Belum ada hasil benchmark.
 
 Troubleshooting: `sudo journalctl -u nathaya-ws -u nathaya-nginx -u nathaya-haproxy --since '-15 min'`.
-Log HTTP HAProxy tidak memuat request line, query, atau header. Jika terlihat
-`state=PR--` dan `upstream=.../<NOSRV>` tanpa alasan kebijakan, periksa format
-HTTP dari capture yang disanitasi. Jika ada `reason=invalid_host`,
-`target_authority_mismatch`, atau `invalid_upgrade`, request sudah mencapai
-kebijakan HAProxy. Log error Nginx tetap terpisah dan bisa memuat URI saat
-terjadi error upstream; jangan bagikan log mentah atau menaruh rahasia di URI.
+HAProxy mencatat koneksi TCP, bukan request line, query, atau header. HTTP 400
+sekarang ditentukan parser/kebijakan Nginx atau handshake WS. Nginx menolak
+duplikasi Host termasuk nilai identik; ini lebih ketat dari HAProxy HTTP lama.
+Saat jalur alias dipakai, uji WSS HTTP/1.1 dengan SNI/Host alias yang sesuai
+dan verifikasi TLS. Jangan bagikan log mentah atau menaruh rahasia di URI.
 
 Cari `invalid_websocket_handshake`, `relay_authentication_failed`,
-`upstream_timeout`, dan `resource_limit_reached`. Jangan unggah konfigurasi
-HAProxy yang memuat token internal. `502` pada WS/WSS bisa berarti backend
+`upstream_timeout`, dan `resource_limit_reached`. Jangan unggah cadangan konfigurasi lama atau include kredensial runtime. `502` pada WS/WSS bisa berarti backend
 penuh atau worker SSH tidak siap (misalnya tidak ada akun aktif).

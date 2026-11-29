@@ -13,7 +13,7 @@ app_files=(
     modules/dashboard/{dashboard.sh,traffic.sh,traffic.py,ports.sh}
     modules/stack/badvpn.py
     modules/menu/{domain,main,set_domain,ssh}.sh
-    modules/ssh/{backend,ws_gateway,transport}.py
+    modules/ssh/{backend,ws_gateway,raw_gateway,transport,nginx_credentials}.py
 )
 deploy_files=(deployment/menu deployment/nathaya-login.sh "deployment/$service" "deployment/$timer")
 local_uid=0
@@ -115,7 +115,8 @@ validate_sources() {
         deployment/ssh-banner.html \
         deployment/legacy/{nathaya-ws,nathaya-haproxy,nathaya-connect}.service \
         deployment/legacy/{nathaya-nginx,nathaya-ws,nathaya-connect}-pre-redesign.service \
-        deployment/legacy/{nathaya-ws,nathaya-connect}-pre-retirement.service; do
+        deployment/legacy/{nathaya-ws,nathaya-connect}-pre-retirement.service \
+        deployment/legacy/{nathaya-haproxy,nathaya-nginx}-pre-tcp-ingress.service; do
         [[ -f "$source_dir/$f" && ! -L "$source_dir/$f" && -r "$source_dir/$f" ]] ||
             die "file sumber hilang, bukan file biasa, atau tidak terbaca: $f"
     done
