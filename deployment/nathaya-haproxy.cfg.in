@@ -129,6 +129,8 @@ frontend nathaya_public
 
     http-request set-var(txn.nathaya_reason) str(method_not_supported) if is_connect
     http-request deny deny_status 403 if is_connect
+    # Count parsed Host fields: HTTP/1 may fold equal Host values before ACLs.
+    # Conflicting Host values are rejected by the strict parser before routing.
     http-request set-var(txn.nathaya_reason) str(invalid_host_count) unless { req.fhdr_cnt(host) eq 1 }
     http-request deny deny_status 400 if { var(txn.nathaya_reason) -m found }
     @ALIAS_HOST_ACL@

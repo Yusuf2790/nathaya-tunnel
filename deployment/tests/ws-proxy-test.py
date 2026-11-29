@@ -78,7 +78,8 @@ async def grpc_path(https, tls, path, size=0):
         while data := await asyncio.wait_for(reader.read(65535), 5):
             for event in conn.receive_data(data):
                 if isinstance(event, ResponseReceived):
-                    assert dict(event.headers)[':status'] == '200'
+                    actual = dict(event.headers).get(':status')
+                    assert actual == '200', f'gRPC {path}: expected HTTP 200, got {actual!r}'
                 elif isinstance(event, DataReceived):
                     body += event.data
                     conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
@@ -89,7 +90,9 @@ async def grpc_path(https, tls, path, size=0):
                 conn.send_data(1, b'x' * available, end_stream=not remaining)
             writer.write(conn.data_to_send())
             await writer.drain()
-        raise AssertionError('HTTP/2 backend did not reply')
+        raise AssertionError(f'gRPC {path}: stream ended without a complete reply')
+    except asyncio.TimeoutError:
+        raise AssertionError(f'gRPC {path}: timed out waiting for HTTP/2 progress') from None
     finally:
         writer.close()
         await writer.wait_closed()
@@ -104,10 +107,12 @@ async def exercise(work, haproxy, nginx_bin):
                     '-keyout', str(key), '-out', str(cert)], check=True, capture_output=True)
     pem.write_bytes(cert.read_bytes() + key.read_bytes())
     captures = []
+    xray_hits = []
+    expected_relay = f'NATHAYA1 {TOKEN} 127.0.0.1\n'.encode()
 
     async def fake_ssh(reader, writer):
         try:
-            captures.append(await reader.readline())
+            captures.append(await reader.readline() == expected_relay)
             writer.write(b'OK\n' + BANNER)
             await writer.drain()
             while data := await reader.read(4096):
@@ -129,6 +134,7 @@ async def exercise(work, haproxy, nginx_bin):
     paths = ('/vless', '/vmess', '/trojan-ws', '/ss-ws')
 
     async def fake_nginx(request):
+        xray_hits.append(request.path)
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         await ws.send_bytes(request.path.encode())
@@ -270,49 +276,79 @@ async def exercise(work, haproxy, nginx_bin):
         finally:
             partial_writer.close()
             await partial_writer.wait_closed()
-        async def request_head(port, payload, check_frame=False):
-            reader, writer = await asyncio.open_connection('127.0.0.1', port)
+        async def request_head(scenario, port, payload, expected_status, *, tls_context=None, check_frame=False):
+            reader, writer = await asyncio.open_connection(
+                '127.0.0.1', port, ssl=tls_context, server_hostname=DOMAIN if tls_context else None,
+            )
             try:
                 writer.write(payload.encode('ascii'))
                 await writer.drain()
-                head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
+                try:
+                    head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
+                except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
+                    raise AssertionError(f'{scenario}: expected HTTP {expected_status!r}, no complete response') from None
+                status_line = head.split(b'\r\n', 1)[0].split(None, 2)
+                # Never include raw response headers or payload in a failure message.
+                actual = status_line[1] if len(status_line) >= 2 and status_line[1].isdigit() else b'unknown'
+                assert actual in expected_status, f'{scenario}: expected HTTP {expected_status!r}, got {actual!r}'
                 if check_frame:
-                    assert await asyncio.wait_for(reader.readexactly(2), 3) == bytes((0x82, len(BANNER)))
-                    assert await asyncio.wait_for(reader.readexactly(len(BANNER)), 3) == BANNER
+                    try:
+                        frame = await asyncio.wait_for(reader.readexactly(2 + len(BANNER)), 3)
+                    except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
+                        raise AssertionError(f'{scenario}: HTTP 101 but no complete SSH identification frame') from None
+                    assert frame == bytes((0x82, len(BANNER))) + BANNER, f'{scenario}: incorrect SSH identification frame'
                 return head
             finally:
                 writer.close()
-                await writer.wait_closed()
+                try:
+                    await writer.wait_closed()
+                except ConnectionError:
+                    pass  # A rejected request may close before the TLS shutdown completes.
 
         # A permitted forward proxy's request format, without using any external proxy.
-        head = await request_head(http, f'GET http://{DOMAIN}/ordinary?x=1 HTTP/1.1\r\nhOsT: {DOMAIN}\r\n'
-                                  'Proxy-Connection: keep-alive\r\nConnection: close\r\n\r\n')
-        assert head.startswith(b'HTTP/1.1 308 ')
-        assert f'location: https://{DOMAIN}/ordinary?x=1\r\n'.encode() in head.lower()
+        head = await request_head('absolute-form redirect', http,
+                                  f'GET http://{DOMAIN}/ordinary?x=1 HTTP/1.1\r\nhOsT: {DOMAIN}\r\n'
+                                  'Proxy-Connection: keep-alive\r\nConnection: close\r\n\r\n', (b'308',))
+        assert f'location: https://{DOMAIN}/ordinary?x=1\r\n'.encode() in head.lower(), 'absolute-form redirect changed path/query'
         for target_host, host_header in ((DOMAIN + ':80', DOMAIN), (DOMAIN, DOMAIN + ':80')):
-            head = await request_head(http, f'GET http://{target_host}/ HTTP/1.1\r\nHost: {host_header}\r\n\r\n')
-            assert head.startswith(b'HTTP/1.1 308 ')
-        before_rejected = len(captures)
-        for payload, allowed_status in (
-            (f'CONNECT {DOMAIN}:109 HTTP/1.1\r\nHost: {DOMAIN}:109\r\n\r\n', (b'400', b'403')),
-            (f'GET http://foreign.example.test/ HTTP/1.1\r\nHost: {DOMAIN}\r\n\r\n', (b'400',)),
-            (f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nMalformed Header: value\r\n\r\n', (b'400',)),
-            (f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nContent-Length: invalid\r\n\r\n', (b'400',)),
-            (f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n', (b'400',)),
-            (f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nHost: {DOMAIN}\r\n\r\n', (b'400',)),
+            await request_head(f'absolute-form default port ({target_host}, {host_header})', http,
+                               f'GET http://{target_host}/ HTTP/1.1\r\nHost: {host_header}\r\n\r\n', (b'308',))
+
+        before_rejected = (len(captures), len(xray_hits))
+        # HAProxy HTTP/1 folds matching Host lines before the ACL sees the headers.
+        # A 308 here is a local canonical redirect, not a backend request.
+        for name, second_host in (('identical Host', DOMAIN), ('case-equivalent Host', DOMAIN.upper())):
+            redirected = await request_head(name, extra_http,
+                                            f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nHost: {second_host}\r\n\r\n', (b'308',))
+            assert f'location: https://{DOMAIN}/\r\n'.encode() in redirected.lower(), f'{name}: expected canonical redirect'
+        for name, payload, expected_status in (
+            ('CONNECT disabled', f'CONNECT {DOMAIN}:109 HTTP/1.1\r\nHost: {DOMAIN}:109\r\n\r\n', (b'400', b'403')),
+            ('foreign absolute authority', f'GET http://foreign.example.test/ HTTP/1.1\r\nHost: {DOMAIN}\r\n\r\n', (b'400',)),
+            ('invalid header name', f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nMalformed Header: value\r\n\r\n', (b'400',)),
+            ('invalid Content-Length', f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nContent-Length: invalid\r\n\r\n', (b'400',)),
+            ('conflicting Content-Length', f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n', (b'400',)),
+            ('conflicting Host', f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nHost: {ALIAS}\r\n\r\n', (b'400',)),
         ):
-            assert (await request_head(extra_http, payload)).split()[1] in allowed_status
-        assert len(captures) == before_rejected
+            await request_head(name, extra_http, payload, expected_status)
+
+        ws_headers = ('uPgRaDe: WebSocket\r\nCoNnEcTiOn: keep-alive, UpGrAdE\r\n'
+                      'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n')
+        probe_tls = ssl.create_default_context(cafile=str(cert))
+        # Probe otherwise routable TLS upgrades, not just the redirect-only listener.
+        for protocol, path in (('SSH', '/'), ('Xray', '/vless')):
+            await request_head(f'{protocol} WSS with conflicting Host', https,
+                               f'GET {path} HTTP/1.1\r\nHost: {DOMAIN}\r\nHost: {ALIAS}\r\n' + ws_headers + '\r\n',
+                               (b'400',), tls_context=probe_tls)
+            await request_head(f'{protocol} WSS with foreign absolute authority', https,
+                               f'GET https://foreign.example.test{path} HTTP/1.1\r\nHost: {DOMAIN}\r\n' + ws_headers + '\r\n',
+                               (b'400',), tls_context=probe_tls)
+        assert (len(captures), len(xray_hits)) == before_rejected, 'local redirects or rejected HTTP reached an upstream'
 
         # Standard WS with case-insensitive header names/token, comma-separated
         # Connection options, and an absolute target normalized before Nginx.
-        ws_head = await request_head(http, (
-            f'GET http://{DOMAIN}/ HTTP/1.1\r\nhOsT: {DOMAIN}\r\n'
-            'uPgRaDe: WebSocket\r\nCoNnEcTiOn: keep-alive, UpGrAdE\r\n'
-            'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n'
-            'Proxy-Authorization: Basic fixture-proxy-log-sentinel\r\n\r\n'
-        ), check_frame=True)
-        assert ws_head.startswith(b'HTTP/1.1 101 ')
+        await request_head('absolute-form WS upgrade', http,
+                           f'GET http://{DOMAIN}/ HTTP/1.1\r\nhOsT: {DOMAIN}\r\n' + ws_headers +
+                           'Proxy-Authorization: Basic fixture-proxy-log-sentinel\r\n\r\n', (b'101',), check_frame=True)
         expected_sessions += 1
         tls = ssl.create_default_context(cafile=str(cert))
         # Connect using loopback fixture address; chain verification stays enabled.
@@ -341,8 +377,9 @@ async def exercise(work, haproxy, nginx_bin):
             async with client.get(f'http://127.0.0.1:{http}/', headers={'Host': ALIAS}, allow_redirects=False) as r:
                 assert r.status == 400
             expected_sessions += 2
-            expected = f'NATHAYA1 {TOKEN} 127.0.0.1\n'.encode()
-            assert captures == [expected] * expected_sessions, captures
+            assert len(captures) == expected_sessions, f'expected {expected_sessions} SSH sessions, got {len(captures)}'
+            assert all(captures), 'SSH relay metadata mismatch'
+            assert xray_hits == list(paths), 'unexpected Xray WebSocket routes'
             rejected = [(f'wss://{ALIAS}:{https}/vless', {'Host': DOMAIN}, 400),
                         (f'wss://127.0.0.1:{https}/vless', {'Host': ALIAS}, 400),
                         (f'ws://127.0.0.1:{http}/', {'Host': ALIAS + ':8080'}, 400),
@@ -354,19 +391,22 @@ async def exercise(work, haproxy, nginx_bin):
                         (f'ws://127.0.0.1:{gateway_port}/', {'Host': DOMAIN}, 403),
                         (f'ws://127.0.0.1:{gateway_port}/', {**headers, 'X-Nathaya-Relay-Auth': TOKEN,
                                                               'X-Nathaya-Source-IP': 'invalid'}, 403)]
-            for url, request_headers, status in rejected:
+            for case, (url, request_headers, status) in enumerate(rejected, 1):
                 try:
                     ws = await client.ws_connect(url, headers=request_headers, ssl=tls)
                 except aiohttp.WSServerHandshakeError as error:
-                    assert error.status == status, error
+                    actual = error.status
+                    if actual != status:
+                        raise AssertionError(f'WS rejection case {case}: expected HTTP {status}, got {actual}') from None
                 else:
                     await ws.close()
-                    raise AssertionError('Invalid WebSocket request accepted')
-            assert captures == [expected] * expected_sessions
+                    raise AssertionError(f'WS rejection case {case}: expected HTTP {status}, got 101')
+            assert len(captures) == expected_sessions, 'rejected WebSocket reached the SSH relay'
+            assert xray_hits == list(paths), 'rejected WebSocket reached Xray'
         for name in ('vless-grpc', 'vmess-grpc', 'trojan-grpc', 'ss-grpc'):
             path = '/' + name + '/Tun'
             size = 1024 * 1024 + 32 if name == 'vless-grpc' else 0
-            assert await grpc_path(https, tls, path, size) == f'{path}:{size}'.encode()
+            assert await grpc_path(https, tls, path, size) == f'{path}:{size}'.encode(), f'gRPC {path}: incorrect upstream reply'
     finally:
         if process is not None:
             process.terminate()
@@ -393,8 +433,8 @@ async def exercise(work, haproxy, nginx_bin):
 
     logs = proxy_log.read_text(errors='replace')
     assert 'http frontend=nathaya_public' in logs
-    assert 'status=400' in logs
-    assert 'reason=invalid_host_count' in logs or 'state=PR--' in logs
+    assert any('status=400' in line and ('reason=invalid_host_count' in line or 'state=PR--' in line)
+               for line in logs.splitlines()), 'missing HAProxy rejection log'
     assert 'fixture-proxy-log-sentinel' not in logs
     assert TOKEN not in logs
     assert '/ordinary?x=1' not in logs
