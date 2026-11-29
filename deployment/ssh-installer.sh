@@ -8,7 +8,7 @@ select_ssh_module() {
     check_parent_dirs "$ssh_link"
     if exists "$unit_dir/$ssh_service"; then
         [[ -f "$unit_dir/$ssh_service" && ! -L "$unit_dir/$ssh_service" ]] && owned "$unit_dir/$ssh_service" &&
-            cmp -s -- "$unit_dir/$ssh_service" "$source_dir/deployment/$ssh_service" || conflict "$unit_dir/$ssh_service"
+            unit_template_known "$unit_dir/$ssh_service" "$ssh_service" || conflict "$unit_dir/$ssh_service"
     fi
     if exists "$ssh_link"; then
         [[ -L "$ssh_link" && -f "$unit_dir/$ssh_service" ]] && owned "$ssh_link" &&

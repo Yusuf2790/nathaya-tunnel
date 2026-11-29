@@ -32,9 +32,7 @@ select_stack() {
         check_parent_dirs "$file"; check_parent_dirs "$link"
         if exists "$file"; then
             [[ -f "$file" && ! -L "$file" ]] && owned "$file" &&
-                { cmp -s -- "$file" "$source_dir/deployment/$unit" ||
-                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-redesign.service" ||
-                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-tcp-ingress.service"; } || conflict "$file"
+                unit_template_known "$file" "$unit" || conflict "$file"
         fi
         if exists "$link"; then
             [[ -L "$link" && -f "$file" ]] && owned "$link" &&

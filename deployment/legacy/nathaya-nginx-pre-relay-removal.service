@@ -1,0 +1,28 @@
+[Unit]
+Description=Nathaya private SSH and Xray HTTP routing
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+Group=haproxy
+RuntimeDirectory=nathaya-nginx
+RuntimeDirectoryMode=0750
+LoadCredential=relay:/etc/nathaya-tunnel/managed-ws/relay.key
+ExecStartPre=/usr/bin/python3 -IB /opt/nathaya/modules/ssh/nginx_credentials.py
+Restart=on-failure
+RestartSec=2s
+ExecStart=/usr/sbin/nginx -p /run/nathaya-nginx/ -c /etc/nathaya-tunnel/managed-stack/nginx.conf -g "daemon off;"
+ExecStartPost=/usr/bin/python3 -IB /opt/nathaya/modules/ssh/nginx_credentials.py --wait-ready
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0
+LimitNOFILE=1024
+
+[Install]
+WantedBy=multi-user.target

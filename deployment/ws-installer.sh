@@ -17,11 +17,7 @@ select_ws_units() {
         check_parent_dirs "$file"; check_parent_dirs "$link"
         if exists "$file"; then
             [[ -f "$file" && ! -L "$file" ]] && owned "$file" &&
-                { cmp -s -- "$file" "$source_dir/deployment/$unit" ||
-                    cmp -s -- "$file" "$source_dir/deployment/legacy/$unit" ||
-                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-redesign.service" ||
-                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-retirement.service" ||
-                    cmp -s -- "$file" "$source_dir/deployment/legacy/${unit%.service}-pre-tcp-ingress.service"; } || conflict "$file"
+                unit_template_known "$file" "$unit" || conflict "$file"
         fi
         if exists "$link"; then
             [[ -L "$link" && -f "$file" ]] && owned "$link" &&
@@ -45,7 +41,7 @@ select_ws_units() {
 # This port and unit name are used only to retire historical deployments.
 select_retired_transport() {
     local file="$unit_dir/$retired_unit" link="$unit_dir/multi-user.target.wants/$retired_unit"
-    local fragment state enabled names candidate fixture recognized=0
+    local fragment state enabled names candidate
     retired_files=()
     check_parent_dirs "$file"; check_parent_dirs "$link"
     fragment=$(unit_property "$retired_unit" FragmentPath) || die "tidak dapat memeriksa $retired_unit"
@@ -53,10 +49,7 @@ select_retired_transport() {
     if ! exists "$file" && ! exists "$link" && [[ -z "$fragment" && "$state" == inactive ]]; then return 0; fi
     [[ -z "$fragment" || "$fragment" == "$file" ]] || conflict "$fragment"
     [[ -f "$file" && ! -L "$file" ]] && owned "$file" || conflict "$file"
-    for fixture in "$source_dir/deployment/legacy/"nathaya-connect{,-pre-redesign,-pre-retirement}.service; do
-        if cmp -s -- "$file" "$fixture"; then recognized=1; break; fi
-    done
-    (( recognized )) || conflict "$file"
+    unit_template_known "$file" "$retired_unit" || conflict "$file"
     names=$(unit_property "$retired_unit" Names) || die "tidak dapat memeriksa alias $retired_unit"
     [[ -z "$names" || "$names" == "$retired_unit" ]] || conflict "$file (alias systemd)"
     for candidate in "$unit_dir"/*.{wants,requires,upholds}/"$retired_unit"; do

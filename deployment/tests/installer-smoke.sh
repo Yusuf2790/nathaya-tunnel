@@ -229,6 +229,40 @@ done
 cmp -s "$work/former-ingress.cfg" "$host/etc/nathaya-tunnel/managed-ws/haproxy.cfg" || fail 'rollback ingress tidak memulihkan konfigurasi lama'
 run_installer "$host" > "$work/ingress-upgraded.out"
 
+# Upgrade dari unit Nginx ber-kredensial relay (pendahulu 6605c5c). Unit lama yang
+# sah harus dikenali, dan kegagalan cutover harus memulihkannya — bukan dianggap benturan.
+cp "$repo/deployment/legacy/nathaya-nginx-pre-relay-removal.service" "$host/etc/systemd/system/nathaya-nginx.service"
+: > "$host/state/actions"
+touch "$host/state/fail-nathaya-nginx.service"
+expect_failure "$host" 'Rollback deployment selesai'
+cmp -s "$repo/deployment/legacy/nathaya-nginx-pre-relay-removal.service" "$host/etc/systemd/system/nathaya-nginx.service" ||
+    fail 'rollback tidak memulihkan unit nginx relay-credential'
+[[ $(cat "$host/state/nathaya-nginx.service") == active ]] || fail 'rollback tidak memulihkan nginx aktif'
+run_installer "$host" > "$work/nginx-relay-removal-upgraded.out"
+cmp -s "$repo/deployment/nathaya-nginx.service" "$host/etc/systemd/system/nathaya-nginx.service" ||
+    fail 'migrasi unit nginx relay-credential tidak mengganti template lama'
+
+# --check harus mengenali unit nginx lama tanpa konflik dan tanpa menulis apa pun.
+host=$(fixture nginx-relay-removal-check)
+cp "$repo/deployment/legacy/nathaya-nginx-pre-relay-removal.service" "$host/etc/systemd/system/nathaya-nginx.service"
+run_installer "$host" --check > "$work/nginx-relay-removal-check.out"
+grep -Fq 'Preflight OK' "$work/nginx-relay-removal-check.out" || fail '--check menolak unit nginx lama'
+cmp -s "$repo/deployment/legacy/nathaya-nginx-pre-relay-removal.service" "$host/etc/systemd/system/nathaya-nginx.service" ||
+    fail '--check mengubah unit nginx'
+[[ ! -e "$host/state/apt" && ! -e "$host/state/actions" && ! -e "$host/opt/nathaya" &&
+   -z $(ls -A "$host/var/backups") ]] || fail '--check menulis fixture'
+
+# Unit asing atau yang dimodifikasi tanpa izin tetap ditolak dan tidak ditimpa.
+host=$(fixture tampered-nginx)
+printf 'foreign nginx unit\n' > "$host/etc/systemd/system/nathaya-nginx.service"
+expect_failure "$host" 'Benturan'
+[[ $(cat "$host/etc/systemd/system/nathaya-nginx.service") == 'foreign nginx unit' ]] || fail 'unit nginx asing diubah'
+sed 's/^Restart=on-failure$/Restart=always/' "$repo/deployment/legacy/nathaya-nginx-pre-relay-removal.service" > "$host/etc/systemd/system/nathaya-nginx.service"
+expect_failure "$host" 'Benturan'
+if cmp -s "$host/etc/systemd/system/nathaya-nginx.service" "$repo/deployment/legacy/nathaya-nginx-pre-relay-removal.service"; then
+    fail 'unit nginx termodifikasi justru dikenali sebagai template'
+fi
+
 host=$(fixture ws-preflight)
 touch "$host/state/want-package" "$host/state/conflict-80"
 expect_failure "$host" 'Benturan TCP 80'
@@ -327,4 +361,4 @@ touch "$host/state/conflict-8443"
 expect_failure "$host" 'Benturan TCP 8443'
 rm -- "$host/state/conflict-8443"
 run_installer "$host" > "$work/retirement-repeat.out"
-printf 'OK: help, check, konflik, lock, validasi unit, fresh, reinstall, rollback, dan hook noninteraktif (mock).\n'
+printf 'OK: help, check, konflik, lock, validasi unit, fresh, reinstall, rollback, versi unit lama/asing, dan hook noninteraktif (mock).\n'

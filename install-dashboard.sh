@@ -73,6 +73,21 @@ conflict() { die "Benturan pada $1; kepemilikan atau formatnya bukan instalasi N
 
 owned() { [[ $(stat -c '%u' -- "$1") == "$local_uid" ]]; }
 
+# Kenali file unit hanya bila isinya byte-identik dengan template Nathaya yang
+# diketahui: template aktif di deployment/ atau salah satu versi yang disimpan
+# di deployment/legacy/. Perbandingan memakai isi template (cmp), bukan nama
+# atau Description service. Pemeriksaan kepemilikan, symlink, izin, dan format
+# tetap dilakukan pemanggil; helper ini tidak pernah mengendurkan pemeriksaan itu.
+unit_template_known() {
+    local file="$1" unit="$2" fixture
+    cmp -s -- "$file" "$source_dir/deployment/$unit" && return 0
+    for fixture in "$source_dir/deployment/legacy/$unit" "$source_dir/deployment/legacy/${unit%.service}-"*.service; do
+        [[ -f "$fixture" && ! -L "$fixture" ]] || continue
+        cmp -s -- "$file" "$fixture" && return 0
+    done
+    return 1
+}
+
 check_parent_dirs() {
     local dir="${1%/*}" mode
     while [[ -n "$dir" && "$dir" != "$path_boundary" ]]; do
@@ -116,7 +131,8 @@ validate_sources() {
         deployment/legacy/{nathaya-ws,nathaya-haproxy,nathaya-connect}.service \
         deployment/legacy/{nathaya-nginx,nathaya-ws,nathaya-connect}-pre-redesign.service \
         deployment/legacy/{nathaya-ws,nathaya-connect}-pre-retirement.service \
-        deployment/legacy/{nathaya-haproxy,nathaya-nginx}-pre-tcp-ingress.service; do
+        deployment/legacy/{nathaya-haproxy,nathaya-nginx}-pre-tcp-ingress.service \
+        deployment/legacy/nathaya-nginx-pre-relay-removal.service; do
         [[ -f "$source_dir/$f" && ! -L "$source_dir/$f" && -r "$source_dir/$f" ]] ||
             die "file sumber hilang, bukan file biasa, atau tidak terbaca: $f"
     done
