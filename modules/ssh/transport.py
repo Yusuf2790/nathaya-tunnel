@@ -1,4 +1,4 @@
-"""Bounded transport plumbing. All upstream connections are to Nathaya's local relay."""
+"""Bounded transport plumbing. Upstreams are Nathaya's loopback relay or a direct SSH backend."""
 import asyncio
 from collections import deque
 import ipaddress
@@ -65,13 +65,17 @@ async def write_to(writer, data):
     await asyncio.wait_for(writer.drain(), DRAIN)
 
 
-async def open_relay(token, peer, port):
+async def open_target(host, port):
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_connection('127.0.0.1', port), HANDSHAKE)
+        return await asyncio.wait_for(asyncio.open_connection(host, port), HANDSHAKE)
     except OSError:
         raise Failure('backend_unavailable') from None
     except asyncio.TimeoutError:
         raise Failure('upstream_timeout') from None
+
+
+async def open_relay(token, peer, port):
+    reader, writer = await open_target('127.0.0.1', port)
     try:
         if isinstance(token, bytes):
             token = token.decode('ascii')

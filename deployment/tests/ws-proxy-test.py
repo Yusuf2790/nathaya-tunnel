@@ -105,19 +105,23 @@ async def grpc_path(https, tls, path, size=0):
 
 async def exercise(work, access_dir, haproxy, nginx_bin):
     strict = os.environ.get("NATHAYA_TEST_STRICT") == "1"
-    expected_sessions = 5 if strict else 7
+    expected_relay_sessions = 3 if strict else 5
+    expected_direct_sessions = 5
+    expected_direct2_sessions = 1
     cert, key, pem = (work / n for n in ('cert.pem', 'key.pem', 'tls.pem'))
     subprocess.run(['openssl', 'req', '-x509', '-nodes', '-newkey', 'rsa:2048', '-days', '1',
                     '-subj', '/CN=' + DOMAIN, '-addext', f'subjectAltName=DNS:{DOMAIN},DNS:{ALIAS},DNS:{SSH_SNI}',
                     '-keyout', str(key), '-out', str(cert)], check=True, capture_output=True)
     pem.write_bytes(cert.read_bytes() + key.read_bytes())
-    captures = []
+    relay_captures = []
+    direct_captures = []
+    direct2_captures = []
     xray_hits = []
     expected_relay = f'NATHAYA1 {TOKEN} 127.0.0.1\n'.encode()
 
-    async def fake_ssh(reader, writer):
+    async def fake_relay(reader, writer):
         try:
-            captures.append(await reader.readline() == expected_relay)
+            relay_captures.append(await reader.readline() == expected_relay)
             writer.write(b'OK\n' + BANNER)
             await writer.drain()
             while data := await reader.read(4096):
@@ -127,15 +131,42 @@ async def exercise(work, access_dir, haproxy, nginx_bin):
             writer.close()
             await writer.wait_closed()
 
-    upstream = await asyncio.start_server(fake_ssh, '127.0.0.1', 0)
-    upstream_port = upstream.sockets[0].getsockname()[1]
-    raw = await asyncio.start_unix_server(gateway.raw_handler(TOKEN, os.geteuid(), upstream_port),
+    async def fake_direct(reader, writer):
+        try:
+            direct_captures.append(True)
+            writer.write(BANNER)
+            await writer.drain()
+            while data := await reader.read(4096):
+                writer.write(data)
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def fake_direct2(reader, writer):
+        try:
+            direct2_captures.append(True)
+            writer.write(BANNER)
+            await writer.drain()
+            while data := await reader.read(4096):
+                writer.write(data)
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    relay_upstream = await asyncio.start_server(fake_relay, '127.0.0.1', 0)
+    relay_port = relay_upstream.sockets[0].getsockname()[1]
+    direct_upstream = await asyncio.start_server(fake_direct, '127.0.0.1', 0)
+    direct_port = direct_upstream.sockets[0].getsockname()[1]
+    direct2_upstream = await asyncio.start_server(fake_direct2, '127.0.0.1', 0)
+    direct2_port = direct2_upstream.sockets[0].getsockname()[1]
+    raw = await asyncio.start_unix_server(gateway.raw_handler(TOKEN, os.geteuid(), relay_port),
                                           path=str(work / "raw.sock"))
-    runner = web.AppRunner(gateway.build_app(TOKEN, DOMAIN, upstream_port, aliases=[ALIAS]), access_log=None)
-    await runner.setup()
-    site = web.TCPSite(runner, '127.0.0.1', 0)
-    await site.start()
-    gateway_port = runner.addresses[0][1]
+    gateway.DEFAULT_TARGET = ('127.0.0.1', direct_port)
+    gateway_server = await asyncio.start_server(
+        gateway.build_handler(DOMAIN, aliases=[ALIAS]), '127.0.0.1', 0)
+    gateway_port = gateway_server.sockets[0].getsockname()[1]
     paths = ('/vless', '/vmess', '/trojan-ws', '/ss-ws')
 
     async def fake_nginx(request):
@@ -174,8 +205,6 @@ async def exercise(work, access_dir, haproxy, nginx_bin):
     renderer_spec.loader.exec_module(renderer)
     routes = [(kind, path, grpc, xray_fixture.addresses[0][1], grpc_port)
               for kind, path, grpc, _, _ in renderer.ROUTES]
-    (work / 'relay-token.conf').write_text(f'set $nathaya_relay_token {TOKEN};\n')
-    (work / 'relay-token.conf').chmod(0o600)
     renderer.render_nginx(work, DOMAIN, (ALIAS,), socket_dir=str(work), ssh_port=gateway_port, routes=routes)
     cfg = (template.replace('    user haproxy\n    group haproxy\n', '')
            .replace('mode 600 user haproxy group haproxy', 'mode 600')
@@ -328,7 +357,7 @@ async def exercise(work, access_dir, haproxy, nginx_bin):
         finally:
             partial_writer.close()
             await partial_writer.wait_closed()
-        async def request_head(scenario, port, payload, expected_status, *, tls_context=None, check_frame=False):
+        async def request_head(scenario, port, payload, expected_status, *, tls_context=None, check_raw=False):
             reader, writer = await asyncio.open_connection(
                 '127.0.0.1', port, ssl=tls_context, server_hostname=DOMAIN if tls_context else None,
             )
@@ -343,12 +372,12 @@ async def exercise(work, access_dir, haproxy, nginx_bin):
                 # Never include raw response headers or payload in a failure message.
                 actual = status_line[1] if len(status_line) >= 2 and status_line[1].isdigit() else b'unknown'
                 assert actual in expected_status, f'{scenario}: expected HTTP {expected_status!r}, got {actual!r}'
-                if check_frame:
+                if check_raw:
                     try:
-                        frame = await asyncio.wait_for(reader.readexactly(2 + len(BANNER)), 3)
+                        banner = await asyncio.wait_for(reader.readexactly(len(BANNER)), 3)
                     except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
-                        raise AssertionError(f'{scenario}: HTTP 101 but no complete SSH identification frame') from None
-                    assert frame == bytes((0x82, len(BANNER))) + BANNER, f'{scenario}: incorrect SSH identification frame'
+                        raise AssertionError(f'{scenario}: HTTP 101 but no complete SSH identification') from None
+                    assert banner == BANNER, f'{scenario}: incorrect raw SSH identification'
                 return head
             finally:
                 writer.close()
@@ -366,7 +395,7 @@ async def exercise(work, access_dir, haproxy, nginx_bin):
             await request_head(f'absolute-form default port ({target_host}, {host_header})', http,
                                f'GET http://{target_host}/ HTTP/1.1\r\nHost: {host_header}\r\n\r\n', (b'308',))
 
-        before_rejected = (len(captures), len(xray_hits))
+        before_rejected = (len(relay_captures), len(direct_captures), len(direct2_captures), len(xray_hits))
         # Nginx is the only public HTTP parser; unlike the old HAProxy HTTP
         # frontend it rejects even equivalent duplicate Host field lines.
         for name, second_host in (('identical Host', DOMAIN), ('case-equivalent Host', DOMAIN.upper())):
@@ -404,19 +433,39 @@ async def exercise(work, access_dir, haproxy, nginx_bin):
                            f'GET /fixture-path-sentinel?fixture-query-sentinel HTTP/1.1\r\nHost: {DOMAIN}\r\n'
                            'Authorization: Basic fixture-auth-sentinel\r\n'
                            'Cookie: trial=fixture-cookie-sentinel\r\nConnection: close\r\n\r\n', (b'308',))
-        assert (len(captures), len(xray_hits)) == before_rejected, 'local redirects or rejected HTTP reached an upstream'
+        assert (len(relay_captures), len(direct_captures), len(direct2_captures), len(xray_hits)) == before_rejected, 'local redirects or rejected HTTP reached an upstream'
 
         # Standard WS with case-insensitive header names/token, comma-separated
         # Connection options, and an absolute target normalized before Nginx.
         await request_head('absolute-form WS upgrade', http,
                            f'GET http://{DOMAIN}/ HTTP/1.1\r\nhOsT: {DOMAIN}\r\n' + ws_headers +
-                           'Proxy-Authorization: Basic fixture-proxy-log-sentinel\r\n\r\n', (b'101',), check_frame=True)
-        expected_sessions += 1
+                           'Proxy-Authorization: Basic fixture-proxy-log-sentinel\r\n\r\n', (b'101',), check_raw=True)
         tls = ssl.create_default_context(cafile=str(cert))
         # Connect using loopback fixture address; chain verification stays enabled.
         tls.check_hostname = False
         headers = {'Host': DOMAIN, 'X-Forwarded-For': '198.51.100.9', 'X-Real-IP': '198.51.100.9',
                    'X-Nathaya-Source-IP': '198.51.100.9', 'X-Nathaya-Relay-Auth': 'client-value'}
+
+        async def raw_ws(port, host, tls_context=None, extra_headers=''):
+            reader, writer = await asyncio.open_connection(
+                '127.0.0.1', port, ssl=tls_context, server_hostname=host if tls_context else None)
+            try:
+                writer.write((f'GET / HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\n'
+                              'Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
+                              'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' + extra_headers + '\r\n').encode('ascii'))
+                await writer.drain()
+                head = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
+                status = head.split(b'\r\n', 1)[0].split(None, 2)[1]
+                assert status == b'101', f'SSH WS {host}:{port}: expected HTTP 101, got {status!r}'
+                return reader, writer
+            except BaseException:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except ConnectionError:
+                    pass
+                raise
+
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8),
                                          connector=aiohttp.TCPConnector(resolver=FixtureResolver())) as client:
             async with client.get(f'http://127.0.0.1:{http}/ordinary', headers=headers, allow_redirects=False) as r:
@@ -426,21 +475,43 @@ async def exercise(work, access_dir, haproxy, nginx_bin):
             for path in paths:
                 async with client.ws_connect(f'wss://127.0.0.1:{https}{path}', headers=headers, ssl=tls) as routed:
                     assert await routed.receive_bytes(timeout=3) == path.encode()
-            for url in (f'ws://127.0.0.1:{http}/', f'wss://127.0.0.1:{https}/'):
-                async with client.ws_connect(url, headers=headers, ssl=tls) as ws:
-                    assert await ws.receive_bytes(timeout=3) == BANNER
-                    await ws.send_bytes(b'fixture SSH bytes')
-                    assert await ws.receive_bytes(timeout=3) == b'fixture SSH bytes'
+            for secure in (False, True):
+                reader, writer = await raw_ws(https if secure else http, DOMAIN, tls if secure else None)
+                try:
+                    assert await asyncio.wait_for(reader.readexactly(len(BANNER)), 3) == BANNER
+                    writer.write(b'fixture SSH bytes')
+                    await writer.drain()
+                    assert await asyncio.wait_for(reader.readexactly(len(b'fixture SSH bytes')), 3) == b'fixture SSH bytes'
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
             alias_tls = ssl.create_default_context(cafile=str(cert))
-            async with client.ws_connect(f'ws://127.0.0.1:{http}/', headers={'Host': ALIAS}) as ws:
-                assert await ws.receive_bytes(timeout=3) == BANNER
-            async with client.ws_connect(f'wss://{ALIAS}:{https}/', headers={'Host': ALIAS}, ssl=alias_tls) as ws:
-                assert await ws.receive_bytes(timeout=3) == BANNER
+            for secure in (False, True):
+                reader, writer = await raw_ws(https if secure else http, ALIAS, alias_tls if secure else None)
+                try:
+                    assert await asyncio.wait_for(reader.readexactly(len(BANNER)), 3) == BANNER
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+            # X-Real-Host selects a different loopback backend (ID1 routing).
+            reader, writer = await raw_ws(http, DOMAIN, extra_headers=f'X-Real-Host: 127.0.0.1:{direct2_port}\r\n')
+            try:
+                assert await asyncio.wait_for(reader.readexactly(len(BANNER)), 3) == BANNER
+                writer.write(b'routed SSH bytes')
+                await writer.drain()
+                assert await asyncio.wait_for(reader.readexactly(len(b'routed SSH bytes')), 3) == b'routed SSH bytes'
+            finally:
+                writer.close()
+                await writer.wait_closed()
             async with client.get(f'http://127.0.0.1:{http}/', headers={'Host': ALIAS}, allow_redirects=False) as r:
                 assert r.status == 400
-            expected_sessions += 2
-            assert len(captures) == expected_sessions, f'expected {expected_sessions} SSH sessions, got {len(captures)}'
-            assert all(captures), 'SSH relay metadata mismatch'
+            assert len(relay_captures) == expected_relay_sessions, (
+                f'expected {expected_relay_sessions} relay sessions, got {len(relay_captures)}')
+            assert all(relay_captures), 'SSH relay metadata mismatch'
+            assert len(direct_captures) == expected_direct_sessions, (
+                f'expected {expected_direct_sessions} direct SSH sessions, got {len(direct_captures)}')
+            assert len(direct2_captures) == expected_direct2_sessions, (
+                f'expected {expected_direct2_sessions} X-Real-Host sessions, got {len(direct2_captures)}')
             assert xray_hits == list(paths), 'unexpected Xray WebSocket routes'
             rejected = [(f'wss://{ALIAS}:{https}/vless', {'Host': DOMAIN}, 400),
                         (f'wss://127.0.0.1:{https}/vless', {'Host': ALIAS}, 400),
@@ -450,9 +521,8 @@ async def exercise(work, access_dir, haproxy, nginx_bin):
                         (f'ws://127.0.0.1:{http}/ssh', headers, 404),  # Obsolete SSH path.
                         (f'ws://127.0.0.1:{extra_http}/', headers, 404),
                         (f'wss://127.0.0.1:{https}/', {'Host': 'other.example.test'}, 400),
-                        (f'ws://127.0.0.1:{gateway_port}/', {'Host': DOMAIN}, 403),
-                        (f'ws://127.0.0.1:{gateway_port}/', {**headers, 'X-Nathaya-Relay-Auth': TOKEN,
-                                                              'X-Nathaya-Source-IP': 'invalid'}, 403)]
+                        (f'ws://127.0.0.1:{gateway_port}/', {'Host': 'other.example.test'}, 400),
+                        (f'ws://127.0.0.1:{gateway_port}/', {**headers, 'X-Real-Host': 'example.com:109'}, 400)]
             for case, (url, request_headers, status) in enumerate(rejected, 1):
                 try:
                     ws = await client.ws_connect(url, headers=request_headers, ssl=tls)
@@ -463,7 +533,9 @@ async def exercise(work, access_dir, haproxy, nginx_bin):
                 else:
                     await ws.close()
                     raise AssertionError(f'WS rejection case {case}: expected HTTP {status}, got 101')
-            assert len(captures) == expected_sessions, 'rejected WebSocket reached the SSH relay'
+            assert len(relay_captures) == expected_relay_sessions, 'rejected WebSocket reached the SSH relay'
+            assert len(direct_captures) == expected_direct_sessions, 'rejected WebSocket reached the direct SSH backend'
+            assert len(direct2_captures) == expected_direct2_sessions, 'rejected WebSocket reached the X-Real-Host backend'
             assert xray_hits == list(paths), 'rejected WebSocket reached Xray'
         for name in ('vless-grpc', 'vmess-grpc', 'trojan-grpc', 'ss-grpc'):
             path = '/' + name + '/Tun'
@@ -520,9 +592,14 @@ async def exercise(work, access_dir, haproxy, nginx_bin):
         await asyncio.gather(access_task, return_exceptions=True)
         access_socket.close()
         await xray_fixture.cleanup()
-        await runner.cleanup()
-        upstream.close()
-        await upstream.wait_closed()
+        gateway_server.close()
+        await gateway_server.wait_closed()
+        relay_upstream.close()
+        await relay_upstream.wait_closed()
+        direct_upstream.close()
+        await direct_upstream.wait_closed()
+        direct2_upstream.close()
+        await direct2_upstream.wait_closed()
 
     logs = proxy_log.read_text(errors='replace')
     assert 'nathaya_tcp80' in logs and 'nathaya_http8080' in logs, 'missing TCP ingress logs'
@@ -544,4 +621,4 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
         with tempfile.TemporaryDirectory(prefix='nathaya-log-', dir=log_parent) as log_directory:
             asyncio.run(asyncio.wait_for(exercise(Path(directory), Path(log_directory), haproxy, nginx), 75))
-    print('OK: banner raw/TLS, bytes fixture, WS/WSS, HTTP lambat, dan routing Xray (bukan autentikasi SSH).')
+    print('OK: banner raw/TLS, bytes fixture, WS/WSS, routing X-Real-Host, dan HTTP lambat.')

@@ -36,8 +36,10 @@ with tempfile.TemporaryDirectory() as temp:
     assert 'syslog:server=unix:/run/systemd/journal/dev-log,tag=nathaya_nginx_access' in nginx
     assert '/dev/stdout' not in nginx
     assert 'map $http_host $nathaya_host' in nginx and 'alias.example alias;' in nginx
-    assert 'include /run/nathaya-nginx/relay-token.conf;' in nginx
-    assert 'proxy_set_header X-Nathaya-Source-IP $proxy_protocol_addr;' in nginx
+    assert 'include /run/nathaya-nginx/relay-token.conf;' not in nginx
+    assert 'proxy_set_header X-Real-Host $http_x_real_host;' in nginx
+    assert 'proxy_set_header X-Nathaya-Relay-Auth $nathaya_relay_token;' not in nginx
+    assert 'proxy_set_header X-Nathaya-Source-IP $proxy_protocol_addr;' not in nginx
     assert 'client_max_body_size 0;' in nginx
     assert 'listen 127.0.0.1:' not in nginx
     assert 'location = / {' in nginx and 'proxy_pass http://127.0.0.1:18080/;' in nginx

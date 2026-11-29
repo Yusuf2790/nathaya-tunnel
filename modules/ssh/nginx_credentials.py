@@ -1,29 +1,18 @@
-"""Materialize a root-provisioned systemd credential as a private Nginx include."""
-import os
-from pathlib import Path
-import re
+"""Wait for Nginx's private Unix listeners to come up.
+
+The relay token is no longer surfaced to Nginx: the WS gateway skips the
+``NATHAYA1`` relay handshake and trusts the local proxy, so Nginx has no
+credential to materialize. This module only remains to give the service an
+ordered readiness probe.
+"""
 import socket
+from pathlib import Path
 import sys
-import tempfile
 import time
 
 
 RUNTIME = Path('/run/nathaya-nginx')
 SOCKETS = ('clear.sock', 'redirect.sock', 'secure.sock', 'h2.sock', 'alias.sock')
-
-
-def main():
-    credential = Path(os.environ['CREDENTIALS_DIRECTORY']) / 'relay'
-    token = credential.read_bytes().strip()
-    if not re.fullmatch(rb'[a-f0-9]{64}', token):
-        raise SystemExit('Invalid Nginx relay credential')
-    fd, filename = tempfile.mkstemp(prefix='.relay-', dir=RUNTIME)
-    try:
-        with os.fdopen(fd, 'wb') as stream:
-            stream.write(b'set $nathaya_relay_token ' + token + b';\n')
-        os.replace(filename, RUNTIME / 'relay-token.conf')
-    finally:
-        Path(filename).unlink(missing_ok=True)
 
 
 def wait_ready():
@@ -42,9 +31,6 @@ def wait_ready():
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--wait-ready']:
-        wait_ready()
-    elif not sys.argv[1:]:
-        main()
-    else:
+    if sys.argv[1:] != ['--wait-ready']:
         raise SystemExit('Invalid invocation')
+    wait_ready()

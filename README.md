@@ -105,15 +105,15 @@ Untuk memilih interface sendiri, tulis namanya pada satu baris di
 ## SSH, WebSocket, dan TLS
 
 Instalasi standar memasang dan mengaktifkan `nathaya-dropbear.service`,
-`nathaya-ws.service` (aiohttp), dan `nathaya-haproxy.service`. Tidak perlu flag.
+`nathaya-ws.service` (gateway WS raw), dan `nathaya-haproxy.service`. Tidak perlu flag.
 `--enable-ssh` masih diterima untuk kompatibilitas dan tidak mengubah hasil.
 
 | Mode klien | Port | Pengaturan |
 |---|---:|---|
 | SSH langsung (NetMod) | 80, 109 dan 143 | Host domain VPS, SSH tanpa WebSocket. |
 | SSH melalui TLS (NetMod) | 443 | Host dan SNI domain VPS, verifikasi TLS aktif. |
-| WS (NoSSL) | 80 | Klien SSH-over-WebSocket standar, host domain VPS, path `/`, TLS mati. |
-| WSS | 443 | Klien SSH-over-WebSocket standar, host dan SNI domain VPS, path `/`, verifikasi TLS aktif. |
+| WS (NoSSL) | 80 | Handshake WS lalu SSH mentah (gaya ID1/NetMod), host domain VPS, path `/`, TLS mati. |
+| WSS | 443 | Handshake WS lalu SSH mentah (gaya ID1/NetMod), host dan SNI domain VPS, path `/`, verifikasi TLS aktif. |
 
 Instalasi baru tanpa konfigurasi port menyimpan `109 143` di
 `/etc/nathaya-tunnel/ssh-ports.conf`. Instal ulang mempertahankan pilihan admin;
@@ -129,8 +129,8 @@ absolute-form (misalnya `GET http://DOMAIN/path HTTP/1.1`), target harus memilik
 path eksplisit dan authority yang sama dengan Host yang diizinkan. Port
 default untuk skema HTTP/HTTPS boleh ditulis eksplisit atau dihilangkan. Target dinormalisasi menjadi path dan query sebelum
 routing. Pada port 80, HTTP biasa tetap mendapat redirect; untuk menyalurkan
-SSH gunakan WebSocket RFC 6455 atau transport SSH raw/TLS, bukan payload
-HTTP yang mengharapkan SSH mentah setelah respons. Proksi HTTP yang hanya
+SSH gunakan handshake WS (respons `101` lalu SSH mentah) atau transport SSH raw/TLS.
+Proksi HTTP yang hanya
 mendukung penerowongan TLS lewat CONNECT tidak dapat memakai Nathaya sebagai
 endpoint proksi. Jangan gunakan Host pihak ketiga.
 
@@ -157,17 +157,21 @@ buat file milik root mode `0600` berisi `enabled` pada
 pembaruan. Setelah 5 detik, hanya koneksi tanpa satu byte pun yang diarahkan
 ke SSH. HTTP tanpa ALPN yang masih diam akan diperlakukan sama; ini sebabnya
 fallback bukan default. Hapus file dan jalankan pembaruan untuk kembali ke
-mode ketat. Raw SSH setelah HTTP `101` bukan RFC 6455 dan tidak didukung.
+mode ketat. Jalur WS mengirim respons `101` statis lalu SSH mentah tanpa frame
+(gaya ID1), bukan RFC 6455; jalur ini tidak memakai relay `NATHAYA1` dan memilih
+backend loopback via `X-Real-Host` (tanpa header: `127.0.0.1:109`).
 
 Hostname tambahan di `/etc/nathaya-tunnel/ssh-tls-sni.conf` tetap opsional
 untuk profil lama dan merutekan SSH sejak awal melalui SNI. Jika dipakai,
 sertifikat juga harus mencakup nama tambahan itu.
 
 HAProxy meneruskan SSH dari port 80 dan SSH melalui TLS dari port 443 ke
-socket Unix internal. Alamat peer diteruskan melalui PROXY v2 dari proses
-HAProxy yang terverifikasi, lalu melalui relay Nathaya. Check User Login tetap
-mencatat IP asal setelah autentikasi SSH, bukan header pilihan klien.
-Rujukan multiplex: [manual HAProxy](https://docs.haproxy.org/2.4/configuration.html).
+socket Unix internal. Jalur SSH raw/TLS memakai PROXY v2 dari proses HAProxy
+yang terverifikasi lalu relay Nathaya (`NATHAYA1`); jalur WS/WSS melewati
+relay itu, memercayai proksi lokal, dan memilih backend SSH loopback langsung
+via `X-Real-Host` (tanpa header: `127.0.0.1:109`), seperti ID1. Check User
+Login tetap mencatat IP asal setelah autentikasi SSH, bukan header pilihan
+klien. Rujukan multiplex: [manual HAProxy](https://docs.haproxy.org/2.4/configuration.html).
 
 Untuk verifikasi di VPS uji, pisahkan **banner/handshake**, **login**, dan
 **trafik yang diteruskan**. Uji kedua profil NetMod sampai autentikasi dan

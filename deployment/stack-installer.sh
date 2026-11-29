@@ -131,7 +131,6 @@ validate_stack() {
         return 1
     fi
     sed "s|/run/nathaya-nginx/|$d/|g" "$d/nginx.conf" > "$d/nginx-test.conf" || return 1
-    printf 'set $nathaya_relay_token "syntax-check-only";\n' > "$d/relay-token.conf" || return 1
     /usr/sbin/nginx -t -p "$d/" -c "$d/nginx-test.conf" || return 1
     for proto in tcp udp; do
         # Resolve paths to staged credentials, then parse the config without starting a listener.

@@ -118,11 +118,18 @@ def render_nginx(directory, domain, aliases=(), socket_dir='/run/nathaya-nginx',
 '''
         if forbidden:
             return block + '            return 403;\n        }\n'
-        meta = (f'            include {socket_dir}/relay-token.conf;\n'
-                '            proxy_set_header X-Nathaya-Relay-Auth $nathaya_relay_token;\n'
-                '            proxy_set_header X-Nathaya-Source-IP $proxy_protocol_addr;\n' if ssh else
-                '            proxy_set_header X-Nathaya-Relay-Auth "";\n'
-                '            proxy_set_header X-Nathaya-Source-IP "";\n')
+        # The SSH gateway no longer reads the relay token; it trusts the local
+        # proxy and picks a loopback backend via X-Real-Host (ID1-style). The
+        # client-supplied header is forwarded verbatim and restricted to
+        # loopback by ws_gateway. X-Nathaya-* are cleared so internal header
+        # names never reach an upstream.
+        if ssh:
+            meta = ('            proxy_set_header X-Real-Host $http_x_real_host;\n'
+                    '            proxy_set_header X-Nathaya-Relay-Auth "";\n'
+                    '            proxy_set_header X-Nathaya-Source-IP "";\n')
+        else:
+            meta = ('            proxy_set_header X-Nathaya-Relay-Auth "";\n'
+                    '            proxy_set_header X-Nathaya-Source-IP "";\n')
         # Include an explicit URI so an absolute-form request is emitted in
         # origin-form on the fixed upstream. The path was checked above.
         return block + proxy_headers + meta + f'            proxy_pass http://127.0.0.1:{port}{path};\n        }}\n'

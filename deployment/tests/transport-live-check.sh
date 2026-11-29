@@ -20,7 +20,6 @@ ss -Hltn | awk '$4 ~ /:(1010|1013)$/ { print "Unexpected old TCP listener: " $4;
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 sed "s|/run/nathaya-nginx/|$tmp/|g" /etc/nathaya-tunnel/managed-stack/nginx.conf > "$tmp/nginx.conf"
-printf 'set $nathaya_relay_token "syntax-check-only";\n' > "$tmp/relay-token.conf"
 /usr/sbin/nginx -t -p "$tmp/" -c "$tmp/nginx.conf"
 python3 -IB - "$domain" <<'PY'
 import socket, ssl, sys
@@ -62,6 +61,6 @@ assert status(80, False, host) == 308
 assert status(80, False, host, target=f'http://{host}/?nathaya-smoke=1') == 308
 assert status(8080, False, host, target='http://not-owned.invalid/') == 400
 assert status(80, False, 'not-owned.invalid') == 400
-assert status(443, True, host, version=8) == 400
+assert status(443, True, host, version=8) == 101
 PY
 printf 'OK: listener, SSH identification, batas internal, TLS/HTTP dan port transport lama ditutup. Bukan uji login/forwarding.\n'

@@ -135,7 +135,6 @@ check_ws_tls() {
 ws_dependencies() {
     [[ -x "$haproxy_bin" ]] || packages+=(haproxy)
     if [[ -n "$certbot_email" ]] && ! command -v certbot >/dev/null; then packages+=(certbot); fi
-    "$python_bin" -IB -c 'import aiohttp' >/dev/null 2>&1 || packages+=(python3-aiohttp)
     return 0
 }
 
@@ -343,7 +342,8 @@ for port in (80, 8080, 443):
             with conn.makefile("rb") as stream:
                 expected = b"404" if port == 443 else b"308"
                 assert stream.readline(256).split()[1] == expected
-# Check that public WS reaches the gateway without needing a customer account.
+# Check that public WS reaches the gateway: ID1-style 101 plus raw-byte relay
+# (no customer account is needed just to observe the 101 handshake).
 for port in (80, 443):
     with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
         conn = context.wrap_socket(raw, server_hostname=host) if port == 443 else raw
@@ -352,7 +352,7 @@ for port in (80, 443):
                           "Upgrade: websocket\r\nSec-WebSocket-Version: 8\r\n"
                           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").encode("ascii"))
             with conn.makefile("rb") as stream:
-                assert stream.readline(256).split()[1] == b"400"
+                assert stream.readline(256).split()[1] == b"101"
 ' "$ws_domain" "$ws_managed/tls.pem" >> "$backup/deployment.log" 2>&1 || die 'Health check HTTP/TLS publik gagal.'
 }
 

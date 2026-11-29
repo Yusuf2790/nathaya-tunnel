@@ -1,10 +1,11 @@
 # Gerbang rilis SSH transport v1.1
 
 Belum valid untuk produksi sampai fixture Linux dan uji VM lulus. Penyebab
-kegagalan aplikasi tertentu belum dikonfirmasi. Gateway yang memberi `101`
-lalu mengirim SSH mentah bukan WebSocket RFC 6455; sukses HTTP `101` atau
-terbacanya `SSH-2.0` juga bukan bukti login maupun forwarding berhasil.
-Gunakan WS biner standar, bukan payload raw-after-HTTP atau Host pihak ketiga.
+kegagalan aplikasi tertentu belum dikonfirmasi. Gateway memberi `101` lalu
+mengirim SSH mentah tanpa frame (gaya ID1, bukan WebSocket RFC 6455); sukses
+HTTP `101` atau terbacanya `SSH-2.0` juga bukan bukti login maupun forwarding
+berhasil. Gunakan klien yang mengirim upgrade WS lalu SSH mentah; jangan
+gunakan Host pihak ketiga.
 
 ## Arsitektur dan handshake raw
 
@@ -14,7 +15,8 @@ ClientHello/SNI, ALPN, dan PROXY v2. TCP 80 HTTP masuk ke `clear.sock`; TCP
 `alias.sock`. Nginx memvalidasi HTTP, Host dan authority; lalu memilih SSH WS
 `/`, Xray WS, atau gRPC. Socket dibatasi oleh direktori mode 0750 dengan grup
 HAProxy. Alamat bersumber dari PROXY protocol, bukan header klien. Kredensial
-relay disediakan systemd dan dipasang sebagai include mode 0600; tidak ada
+relay (`NATHAYA1`) hanya dipakai relay raw 18091 dan disediakan systemd ke
+`nathaya-ws`; Nginx dan jalur WS tidak memuat token relay, sehingga tidak ada
 secret di template Nginx atau konfigurasi HAProxy baru.
 
 **Handshake raw bukan protokol publik baru.** Klien mengirim identifikasi SSH
@@ -34,7 +36,12 @@ mendukung klien server-first. Mode silent kompatibilitas tetap opt-in.
    mengautentikasi metadata relay, bukan akun SSH.
 3. Setelah ACK, Asyncio memompa byte SSH dua arah tanpa framing tambahan.
    Batas chunk 32 KiB, timeout drain/half-close 15 detik, idle baca per arah
-   900 detik, dan maksimum 64 sesi raw/TLS. WS tetap jalur RFC 6455 terpisah.
+   900 detik, dan maksimum 64 sesi raw/TLS.
+4. Jalur WS/WSS memakai handshake `101` statis lalu SSH mentah tanpa frame
+   (gaya ID1) tetapi tidak lewat relay `NATHAYA1`: gateway memercayai proksi
+   lokal dan membuka backend SSH loopback langsung. Backend dipilih via
+   `X-Real-Host: <host>:<port>` (hanya loopback); tanpa header, default
+   `127.0.0.1:109`. `X-Split` diterima tetapi tidak mengubah routing.
 
 ## Update dan rollback
 
@@ -63,7 +70,8 @@ mendukung klien server-first. Mode silent kompatibilitas tetap opt-in.
   rollback unit/file. Simpan cadangan secara terbatas karena memuat kunci.
 - Rotasi relay internal: `sudo bash install-dashboard.sh --rotate-relay-key`
   dalam maintenance window. Penggantian file dan restart terkoordinasi oleh
-  transaksi installer. Rotasi ini tidak mengganti akun SSH. Jangan mengedit `managed-ws/relay.key` atau HAProxy secara terpisah.
+  transaksi installer. Token ini hanya dipakai relay raw 18091, bukan jalur
+  WS/WSS. Rotasi tidak mengganti akun SSH. Jangan mengedit `managed-ws/relay.key` atau HAProxy secara terpisah.
 
 ## Fixture Linux (tidak memodifikasi VPS)
 
@@ -86,9 +94,10 @@ bash deployment/tests/installer-smoke.sh
 ```
 
 Fixture HAProxy/Nginx butuh paket `haproxy`, `nginx` (HTTP/2), `openssl`,
-`python3-aiohttp` dan `python3-h2`. Jalankan non-root. Fixture installer
-memalsukan systemd; fixture relay bukan login Dropbear. Sertakan file untracked
-dalam review Git. Jangan tampilkan isi konfigurasi/backup yang menyimpan rahasia.
+`python3-aiohttp` dan `python3-h2`; `aiohttp` hanya untuk fixture WS, bukan
+dependensi runtime gateway. Jalankan non-root. Fixture installer memalsukan
+systemd; fixture relay bukan login Dropbear. Sertakan file untracked dalam
+review Git. Jangan tampilkan isi konfigurasi/backup yang menyimpan rahasia.
 
 ## VM13775 atau VM systemd yang disetujui
 
@@ -101,7 +110,8 @@ dalam review Git. Jangan tampilkan isi konfigurasi/backup yang menyimpan rahasia
 2. Login melalui direct 109 dan 143, TCP 80, SSH TLS 443, WS/WSS `/`, dan
    WSS menggunakan alias jika dikonfigurasi. Gunakan target forwarding uji yang
    diizinkan. Uji password salah, shell/PTY, Host yang tidak terdaftar, auth relay
-   salah, dan pencatatan alamat sumber IPv4/IPv6. Uji putus sambung agar slot dilepas.
+   salah pada jalur raw, routing WS `X-Real-Host` ke backend loopback, dan
+   pencatatan alamat sumber IPv4/IPv6. Uji putus sambung agar slot dilepas.
 3. Uji Create, Trial, Renew, Delete, expiry, Lock/Unlock; uji data tetap ada
    setelah upgrade/reinstall. Uji sesi paralel dan IP berbeda; **Limit IP dan
    batas sesi per akun belum ditegakkan oleh backend saat ini**, jadi jangan
@@ -125,9 +135,9 @@ memuat status dan durasi; untuk WS, log ditulis setelah koneksi berakhir.
 Verifikasi pengiriman di VM setelah restart. Syslog/journald adalah best-effort.
 
 Untuk NetMod, HTTP Custom, atau HTTP Injector gunakan profil SSH langsung,
-SSH TLS, atau WS/WSS RFC 6455 asli. Pilih WS/WSS hanya jika aplikasi membuat
-GET Upgrade, memvalidasi balasan server, dan mengirim frame biner. Metode
-`GET-RAY` dan relay byte SSH mentah setelah respons HTTP tidak didukung.
+SSH TLS, atau WS/WSS. Pilih WS/WSS bila aplikasi membuat GET Upgrade lalu
+mengirim SSH mentah; balasan `101` statis dan relay byte mentah kini didukung
+(gaya ID1). Metode `GET-RAY` tetap tidak didukung.
 Proxy resmi dapat digunakan hanya jika mendukung transport standar tersebut;
 Nathaya bukan forward proxy dan tidak menyediakan CONNECT.
  HTTP 400
@@ -136,6 +146,9 @@ duplikasi Host termasuk nilai identik; ini lebih ketat dari HAProxy HTTP lama.
 Saat jalur alias dipakai, uji WSS HTTP/1.1 dengan SNI/Host alias yang sesuai
 dan verifikasi TLS. Jangan bagikan log mentah atau menaruh rahasia di URI.
 
-Cari `invalid_websocket_handshake`, `relay_authentication_failed`,
-`upstream_timeout`, dan `resource_limit_reached`. Jangan unggah cadangan konfigurasi lama atau include kredensial runtime. `502` pada WS/WSS bisa berarti backend
-penuh atau worker SSH tidak siap (misalnya tidak ada akun aktif).
+Cari `invalid_http_request`, `invalid_host`, `invalid_backend`,
+`untrusted_proxy`, `invalid_proxy_metadata`, `relay_authentication_failed`,
+`backend_unavailable`, `upstream_timeout`, dan `resource_limit_reached`.
+Jangan unggah cadangan konfigurasi lama atau include kredensial runtime.
+`502` pada WS/WSS bisa berarti backend langsung penuh/tidak tersedia
+(`backend_unavailable`) atau worker SSH tidak siap (misalnya tidak ada akun aktif).
