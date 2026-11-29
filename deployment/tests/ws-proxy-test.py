@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Local HAProxy + Nginx + aiohttp integration; ephemeral ports, synthetic relay, no systemd."""
 import asyncio
+import grp
 import importlib.util
 import json
 import os
 from pathlib import Path
+import pwd
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import tempfile
 
@@ -100,7 +103,7 @@ async def grpc_path(https, tls, path, size=0):
         await writer.wait_closed()
 
 
-async def exercise(work, haproxy, nginx_bin):
+async def exercise(work, access_dir, haproxy, nginx_bin):
     strict = os.environ.get("NATHAYA_TEST_STRICT") == "1"
     expected_sessions = 5 if strict else 7
     cert, key, pem = (work / n for n in ('cert.pem', 'key.pem', 'tls.pem'))
@@ -185,11 +188,32 @@ async def exercise(work, haproxy, nginx_bin):
     config = work / 'haproxy.cfg'
     config.write_text(cfg)
     nginx_config = work / 'nginx.conf'
-    syslog_path = str(work / 'access.sock')
-    nginx_config.write_text(nginx_config.read_text().replace('/run/systemd/journal/dev-log', syslog_path))
+    syslog_path = access_dir / 'access.sock'
+    uid, gid = os.geteuid(), os.getegid()
+    worker_directive = ''
+    if uid == 0:
+        # Make the root-started master's worker identity deterministic, without
+        # running workers as root or depending on Nginx's compiled-in user.
+        worker = pwd.getpwnam('nobody')
+        uid, gid = worker.pw_uid, worker.pw_gid
+        assert uid != 0 and gid != 0, 'fixture needs an unprivileged Nginx worker account'
+        worker_directive = f'user {worker.pw_name} {grp.getgrgid(gid).gr_name};\n'
+    nginx_config.write_text(worker_directive + nginx_config.read_text().replace(
+        '/run/systemd/journal/dev-log', str(syslog_path)))
     access_socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    access_socket.bind(syslog_path)
-    access_socket.setblocking(False)
+    try:
+        access_dir.chmod(0o700)
+        access_socket.bind(str(syslog_path))
+        syslog_path.chmod(0o600)
+        if os.geteuid() == 0:
+            # Python already holds the receiving FD. Give the worker access to
+            # only this socket and its private directory, not to the test tree.
+            os.chown(syslog_path, uid, gid)
+            os.chown(access_dir, uid, gid)
+        access_socket.setblocking(False)
+    except OSError as error:
+        access_socket.close()
+        raise AssertionError(f'Nginx fixture syslog setup failed: {error.strerror}; worker uid={uid} gid={gid}') from None
     records = []
     access_ready = asyncio.Event()
 
@@ -204,9 +228,12 @@ async def exercise(work, haproxy, nginx_bin):
     access_task = asyncio.create_task(read_access())
     process = nginx_process = None
     proxy_log = work / 'haproxy.log'
+    nginx_errors = work / 'nginx.stderr'
     try:
         subprocess.run([nginx_bin, '-t', '-p', str(work) + '/', '-c', str(work / 'nginx.conf')], check=True)
-        nginx_process = subprocess.Popen([nginx_bin, '-p', str(work) + '/', '-c', str(work / 'nginx.conf'), '-g', 'daemon off;'])
+        with nginx_errors.open('wb') as errors:
+            nginx_process = subprocess.Popen([nginx_bin, '-p', str(work) + '/', '-c', str(nginx_config),
+                                              '-g', 'daemon off;'], stderr=errors)
         for _ in range(50):
             if all((work / name).is_socket() for name in renderer.NGINX_INGRESS):
                 break
@@ -442,7 +469,21 @@ async def exercise(work, haproxy, nginx_bin):
             path = '/' + name + '/Tun'
             size = 1024 * 1024 + 32 if name == 'vless-grpc' else 0
             assert await grpc_path(https, tls, path, size) == f'{path}:{size}'.encode(), f'gRPC {path}: incorrect upstream reply'
-        await asyncio.wait_for(access_ready.wait(), 4)
+        try:
+            await asyncio.wait_for(access_ready.wait(), 4)
+        except asyncio.TimeoutError:
+            permission_denied = any(b'Permission denied' in line and b'while logging to syslog' in line
+                                    for line in nginx_errors.read_bytes().splitlines())
+            socket_stat, dir_stat = syslog_path.stat(), access_dir.stat()
+            missing = [code for code in ('308', '400', '101')
+                       if not any(f'"status":"{code}"'.encode() in line for line in records)]
+            detail = 'Permission denied while logging to syslog' if permission_denied else 'missing access datagrams'
+            raise AssertionError(
+                f'Nginx fixture syslog: {detail}; worker uid={uid} gid={gid}; '
+                f'directory uid={dir_stat.st_uid} gid={dir_stat.st_gid} mode={stat.S_IMODE(dir_stat.st_mode):04o}; '
+                f'socket uid={socket_stat.st_uid} gid={socket_stat.st_gid} mode={stat.S_IMODE(socket_stat.st_mode):04o}; '
+                f'missing HTTP statuses: {", ".join(missing)}'
+            ) from None
         for line in records:
             prefix, separator, body = line.partition(b'{')
             assert separator and b'nathaya_nginx_access:' in prefix, 'wrong Nginx log format'
@@ -457,9 +498,6 @@ async def exercise(work, haproxy, nginx_bin):
                                                b'fixture-auth-sentinel', b'fixture-cookie-sentinel',
                                                b'fixture-proxy-log-sentinel', TOKEN.encode())), 'private field in access log'
     finally:
-        access_task.cancel()
-        await asyncio.gather(access_task, return_exceptions=True)
-        access_socket.close()
         if process is not None:
             process.terminate()
             try:
@@ -478,6 +516,9 @@ async def exercise(work, haproxy, nginx_bin):
             except subprocess.TimeoutExpired:
                 nginx_process.kill()
                 nginx_process.wait()
+        access_task.cancel()
+        await asyncio.gather(access_task, return_exceptions=True)
+        access_socket.close()
         await xray_fixture.cleanup()
         await runner.cleanup()
         upstream.close()
@@ -497,6 +538,10 @@ if __name__ == '__main__':
     nginx = shutil.which('nginx') or '/usr/sbin/nginx'
     if not os.access(nginx, os.X_OK):
         raise SystemExit('Nginx diperlukan untuk uji integrasi lokal.')
+    # Even under root with a private TMPDIR, the unprivileged worker must be
+    # able to traverse the parent of its separate mode-0700 log directory.
+    log_parent = '/tmp' if os.geteuid() == 0 else None
     with tempfile.TemporaryDirectory() as directory:
-        asyncio.run(asyncio.wait_for(exercise(Path(directory), haproxy, nginx), 75))
+        with tempfile.TemporaryDirectory(prefix='nathaya-log-', dir=log_parent) as log_directory:
+            asyncio.run(asyncio.wait_for(exercise(Path(directory), Path(log_directory), haproxy, nginx), 75))
     print('OK: banner raw/TLS, bytes fixture, WS/WSS, HTTP lambat, dan routing Xray (bukan autentikasi SSH).')
