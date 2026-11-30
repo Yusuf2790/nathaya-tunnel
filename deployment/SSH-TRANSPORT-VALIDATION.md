@@ -130,14 +130,23 @@ Troubleshooting: `sudo journalctl -u nathaya-ws -u nathaya-nginx -u nathaya-hapr
 HAProxy mencatat koneksi TCP, bukan request line, query, atau header. Access
 log Nginx dikirim ke socket syslog journald di `/run/systemd/journal/dev-log`,
 tanpa `/dev/stdout` atau file log runtime yang tumbuh sendiri. Cek hasilnya di
-`sudo journalctl -u nathaya-nginx.service -t nathaya_nginx_access`. Log hanya
-memuat status dan durasi; untuk WS, log ditulis setelah koneksi berakhir.
-Verifikasi pengiriman di VM setelah restart. Syslog/journald adalah best-effort.
+`sudo journalctl -u nathaya-nginx.service -t nathaya_nginx_access`. Log memuat
+`method`, `version`, `status`, `upstream_status`, `reason`, dan `duration_s` —
+tanpa path, query, Host, alamat, atau header sensitif. Untuk WS, log ditulis
+setelah koneksi berakhir. `reason` menandai kategori penolakan Nginx:
+`untrusted_proxy`, `connect_disabled`, `authority_mismatch`,
+`invalid_request_uri`, `invalid_host`, `bad_alias`, `not_websocket`,
+`not_upgrade`, `invalid_path`, `redirect_upgrade_denied`, `no_route`,
+`forbidden`, `grpc_upgrade_denied`, `grpc_method`, dan `grpc_content_type`;
+nilai `accepted` atau `redirect` untuk yang diteruskan/dialihkan. Verifikasi
+pengiriman di VM setelah restart. Syslog/journald adalah best-effort.
 
 Untuk NetMod, HTTP Custom, atau HTTP Injector gunakan profil SSH langsung,
 SSH TLS, atau WS/WSS. Pilih WS/WSS bila aplikasi membuat GET Upgrade lalu
 mengirim SSH mentah; balasan `101` statis dan relay byte mentah kini didukung
-(gaya ID1). Metode `GET-RAY` tetap tidak didukung.
+(gaya ID1). Payload lama ID1 yang mengirim `Connection: Keep-Alive` dengan
+`Upgrade: websocket` (tanpa token `upgrade` di header Connection) juga diterima,
+tetap wajib header `Upgrade: websocket`. Metode `GET-RAY` tetap tidak didukung.
 Proxy resmi dapat digunakan hanya jika mendukung transport standar tersebut;
 Nathaya bukan forward proxy dan tidak menyediakan CONNECT.
  HTTP 400

@@ -57,10 +57,21 @@ def status(port, tls, authority, version=None, target='/'):
             with conn.makefile('rb') as reader:
                 return int(reader.readline(512).split()[1])
 
+def legacy_status(port, tls, authority):
+    with socket.create_connection(('127.0.0.1', port), timeout=5) as raw:
+        with (context.wrap_socket(raw, server_hostname=host) if tls else raw) as conn:
+            request = (f'GET / HTTP/1.1\r\nHost: {authority}\r\nConnection: Keep-Alive\r\n'
+                       'User-Agent: nathaya-smoke\r\nUpgrade: websocket\r\n\r\n')
+            conn.sendall(request.encode('ascii'))
+            with conn.makefile('rb') as reader:
+                return int(reader.readline(512).split()[1])
+
 assert status(80, False, host) == 308
 assert status(80, False, host, target=f'http://{host}/?nathaya-smoke=1') == 308
 assert status(8080, False, host, target='http://not-owned.invalid/') == 400
 assert status(80, False, 'not-owned.invalid') == 400
 assert status(443, True, host, version=8) == 101
+assert legacy_status(80, False, host) == 101
+assert legacy_status(443, True, host) == 101
 PY
 printf 'OK: listener, SSH identification, batas internal, TLS/HTTP dan port transport lama ditutup. Bukan uji login/forwarding.\n'

@@ -27,6 +27,10 @@ SPEC.loader.exec_module(gateway)
 DOMAIN = 'tunnel.example.test'
 ALIAS = 'alias.example.test'
 SSH_SNI = 'ssh.example.test'
+REASONS = frozenset(('accepted', 'redirect', 'untrusted_proxy', 'connect_disabled',
+                     'authority_mismatch', 'invalid_request_uri', 'invalid_host', 'bad_alias',
+                     'not_websocket', 'not_upgrade', 'invalid_path', 'redirect_upgrade_denied',
+                     'no_route', 'forbidden', 'grpc_upgrade_denied', 'grpc_method', 'grpc_content_type'))
 
 
 class FixtureResolver(aiohttp.abc.AbstractResolver):
@@ -106,7 +110,7 @@ async def grpc_path(https, tls, path, size=0):
 async def exercise(work, access_dir, haproxy, nginx_bin):
     strict = os.environ.get("NATHAYA_TEST_STRICT") == "1"
     expected_relay_sessions = 3 if strict else 5
-    expected_direct_sessions = 5
+    expected_direct_sessions = 7
     expected_direct2_sessions = 1
     cert, key, pem = (work / n for n in ('cert.pem', 'key.pem', 'tls.pem'))
     subprocess.run(['openssl', 'req', '-x509', '-nodes', '-newkey', 'rsa:2048', '-days', '1',
@@ -440,6 +444,16 @@ async def exercise(work, access_dir, haproxy, nginx_bin):
         await request_head('absolute-form WS upgrade', http,
                            f'GET http://{DOMAIN}/ HTTP/1.1\r\nhOsT: {DOMAIN}\r\n' + ws_headers +
                            'Proxy-Authorization: Basic fixture-proxy-log-sentinel\r\n\r\n', (b'101',), check_raw=True)
+        # Regression: the legacy ID1 payload advertises Connection: Keep-Alive
+        # (no "upgrade" token) alongside Upgrade: websocket. Nginx must accept it
+        # exactly like ID1's HAProxy path_rules did, while still requiring the
+        # Upgrade header and a loopback-only backend.
+        for name, port, context in (('legacy Keep-Alive payload', http, None),
+                                    ('legacy Keep-Alive payload (WSS)', https, probe_tls)):
+            await request_head(name, port,
+                               f'GET / HTTP/1.1\r\nHost: {DOMAIN}\r\nConnection: Keep-Alive\r\n'
+                               'User-Agent: nathaya-fixture\r\nUpgrade: websocket\r\n\r\n',
+                               (b'101',), tls_context=context, check_raw=True)
         tls = ssl.create_default_context(cafile=str(cert))
         # Connect using loopback fixture address; chain verification stays enabled.
         tls.check_hostname = False
@@ -563,8 +577,14 @@ async def exercise(work, access_dir, haproxy, nginx_bin):
                 record = json.loads(separator + body)
             except ValueError:
                 raise AssertionError('invalid Nginx access JSON') from None
-            assert set(record) == {'status', 'duration_s'}, 'unexpected fields in Nginx access log'
+            assert set(record) == {'method', 'version', 'status', 'upstream_status', 'reason', 'duration_s'}, (
+                'unexpected fields in Nginx access log')
             assert len(record['status']) == 3 and record['status'].isdigit(), 'invalid access status'
+            assert record['method'] == '' or record['method'].isupper(), 'invalid access method'
+            assert record['version'] == '' or record['version'].startswith('HTTP/'), 'invalid access version'
+            assert record['upstream_status'] == '' or all(
+                part.isdigit() and len(part) == 3 for part in record['upstream_status'].split(',')), 'invalid upstream status'
+            assert record['reason'] == '' or record['reason'] in REASONS, 'invalid rejection reason'
             assert float(record['duration_s']) >= 0, 'invalid access duration'
             assert not any(s in line for s in (b'fixture-path-sentinel', b'fixture-query-sentinel',
                                                b'fixture-auth-sentinel', b'fixture-cookie-sentinel',

@@ -85,11 +85,11 @@ def render_nginx(directory, domain, aliases=(), socket_dir='/run/nathaya-nginx',
         "~*^[|]([^:|]+)(?::80)?[|]\1(?::80)?$" 1;
         "~*^s[|]([^:|]+)(?::443)?[|]\1(?::443)?$" 1;
     }
-    map $http_connection $nathaya_conn_upgrade {
+    map $http_connection $nathaya_conn_ws {
         default 0;
-        "~*(^|,)[[:space:]]*upgrade[[:space:]]*(,|$)" 1;
+        "~*(^|,)[[:space:]]*(upgrade|keep-alive)[[:space:]]*(,|$)" 1;
     }
-    map "$server_protocol:$request_method:$http_upgrade:$nathaya_conn_upgrade:$http_content_length:$http_transfer_encoding" $nathaya_ws_ok {
+    map "$server_protocol:$request_method:$http_upgrade:$nathaya_conn_ws:$http_content_length:$http_transfer_encoding" $nathaya_ws_ok {
         default 0;
         "~*^HTTP/1[.]1:GET:websocket:1:0*:$" 1;
     }
@@ -112,12 +112,12 @@ def render_nginx(directory, domain, aliases=(), socket_dir='/run/nathaya-nginx',
     def ws_location(path, port, ssh=False, forbidden=False):
         path_check = '$request_uri != "/"' if ssh else f'$request_uri !~ "^{path}([?]|$)"'
         block = f'''        location = {path} {{
-            if ({path_check}) {{ return 404; }}
-            if ($http_upgrade = "") {{ return 404; }}
-            if ($nathaya_ws_ok = 0) {{ return 400; }}
+            if ({path_check}) {{ set $nathaya_reason "invalid_path"; return 404; }}
+            if ($http_upgrade = "") {{ set $nathaya_reason "not_upgrade"; return 404; }}
+            if ($nathaya_ws_ok = 0) {{ set $nathaya_reason "not_websocket"; return 400; }}
 '''
         if forbidden:
-            return block + '            return 403;\n        }\n'
+            return block + '            set $nathaya_reason "forbidden"; return 403;\n        }\n'
         # The SSH gateway no longer reads the relay token; it trusts the local
         # proxy and picks a loopback backend via X-Real-Host (ID1-style). The
         # client-supplied header is forwarded verbatim and restricted to
@@ -135,10 +135,10 @@ def render_nginx(directory, domain, aliases=(), socket_dir='/run/nathaya-nginx',
         return block + proxy_headers + meta + f'            proxy_pass http://127.0.0.1:{port}{path};\n        }}\n'
 
     grpc = ''.join(f'''        location ^~ /{name}/ {{
-            if ($request_uri !~ "^/{name}/") {{ return 404; }}
-            if ($http_upgrade != "") {{ return 404; }}
-            if ($request_method != POST) {{ return 400; }}
-            if ($content_type !~* "^application/grpc([+;]|$)") {{ return 400; }}
+            if ($request_uri !~ "^/{name}/") {{ set $nathaya_reason "invalid_path"; return 404; }}
+            if ($http_upgrade != "") {{ set $nathaya_reason "grpc_upgrade_denied"; return 404; }}
+            if ($request_method != POST) {{ set $nathaya_reason "grpc_method"; return 400; }}
+            if ($content_type !~* "^application/grpc([+;]|$)") {{ set $nathaya_reason "grpc_content_type"; return 400; }}
             client_max_body_size 0;
             grpc_read_timeout 1h;
             grpc_send_timeout 1h;
@@ -158,24 +158,25 @@ def render_nginx(directory, domain, aliases=(), socket_dir='/run/nathaya-nginx',
         clear, redirect, alias = name == 'clear', name == 'redirect', name == 'alias'
         block = f'''    server {{
         listen unix:{socket_dir}/{name}.sock proxy_protocol{' http2' if h2 else ''};
-        if ($proxy_protocol_addr = "") {{ return 400; }}
-        if ($request_method = CONNECT) {{ return 403; }}
-        if ($nathaya_target_ok = 0) {{ return 400; }}
-        if ($request_uri ~ "^(//|[^/])|#") {{ return 400; }}
-        if ($nathaya_host = invalid) {{ return 400; }}
+        set $nathaya_reason "accepted";
+        if ($proxy_protocol_addr = "") {{ set $nathaya_reason "untrusted_proxy"; return 400; }}
+        if ($request_method = CONNECT) {{ set $nathaya_reason "connect_disabled"; return 403; }}
+        if ($nathaya_target_ok = 0) {{ set $nathaya_reason "authority_mismatch"; return 400; }}
+        if ($request_uri ~ "^(//|[^/])|#") {{ set $nathaya_reason "invalid_request_uri"; return 400; }}
+        if ($nathaya_host = invalid) {{ set $nathaya_reason "invalid_host"; return 400; }}
 '''
         if alias:
-            block += '        if ($nathaya_host != alias) { return 400; }\n'
+            block += '        if ($nathaya_host != alias) { set $nathaya_reason "invalid_host"; return 400; }\n'
         if redirect or h2:
-            block += '        if ($nathaya_host != canonical) { return 400; }\n'
+            block += '        if ($nathaya_host != canonical) { set $nathaya_reason "invalid_host"; return 400; }\n'
         elif not alias:
-            block += '        if ($nathaya_bad_alias = 1) { return 400; }\n'
+            block += '        if ($nathaya_bad_alias = 1) { set $nathaya_reason "bad_alias"; return 400; }\n'
         else:
-            block += '        if ($nathaya_ws_ok = 0) { return 400; }\n        if ($request_uri != "/") { return 400; }\n'
+            block += '        if ($nathaya_ws_ok = 0) { set $nathaya_reason "not_websocket"; return 400; }\n        if ($request_uri != "/") { set $nathaya_reason "invalid_path"; return 400; }\n'
         if redirect:
-            block += '        if ($http_upgrade != "") { return 404; }\n'
+            block += '        if ($http_upgrade != "") { set $nathaya_reason "redirect_upgrade_denied"; return 404; }\n'
         if clear or redirect:
-            block += f'        if ($http_upgrade = "") {{ return 308 https://{domain}$request_uri; }}\n'
+            block += f'        if ($http_upgrade = "") {{ set $nathaya_reason "redirect"; return 308 https://{domain}$request_uri; }}\n'
         if not redirect and not h2:
             block += '        proxy_read_timeout 15m;\n        proxy_send_timeout 15m;\n'
             block += ws_location('/', ssh_port, ssh=True)
@@ -183,7 +184,7 @@ def render_nginx(directory, domain, aliases=(), socket_dir='/run/nathaya-nginx',
                 block += ''.join(ws_location(path, port, forbidden=clear) for _, path, _, port, _ in routes)
         if (not clear and not redirect and not alias):
             block += grpc
-        return block + '        location / { return 404; }\n    }\n'
+        return block + '        location / { set $nathaya_reason "no_route"; return 404; }\n    }\n'
 
     blocks = ''.join(ingress(socket[:-5], h2=socket == 'h2.sock') for socket in NGINX_INGRESS)
     write(directory / 'nginx.conf', f'''worker_processes 1;
@@ -191,7 +192,7 @@ error_log stderr crit;
 pid nginx.pid;
 events {{ worker_connections 512; }}
 http {{
-    log_format nathaya_access escape=json '{{"status":"$status","duration_s":"$request_time"}}';
+    log_format nathaya_access escape=json '{{"method":"$request_method","version":"$server_protocol","status":"$status","upstream_status":"$upstream_status","reason":"$nathaya_reason","duration_s":"$request_time"}}';
     access_log syslog:server=unix:/run/systemd/journal/dev-log,tag=nathaya_nginx_access,severity=info,nohostname nathaya_access;
     ignore_invalid_headers on;
     client_header_timeout 10s;
